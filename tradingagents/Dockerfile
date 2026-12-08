@@ -22,11 +22,11 @@ ARG TA_VERSION=v0.7.1
 # keeps the agent's wallet and signs what its mandates allow.
 ARG HL_SDK_VERSION=0.24.1
 # Chat channels (Telegram, Feishu/Lark, Slack, Discord, DingTalk, WeCom,
-# Mattermost): channel-gateway (github.com/AttestX/channel-gateway), Hermes's
+# Mattermost): channel-gateway (github.com/ZactoAI/channel-gateway), Hermes's
 # messaging gateway in proxy mode, self-contained in /opt/channels with its own
 # Python. The shim starts it; it forwards chat messages to the shim. Pinned by
 # digest; a published channel-gateway tag is never moved either.
-ARG CHANNELS_IMAGE=ghcr.io/attestx/channel-gateway:0.23.3-1@sha256:5ae447d92a798b5c5c041c69e212ef759d3cbd628f5cf6455deaf8a3dfe9c5b1
+ARG CHANNELS_IMAGE=ghcr.io/zactoai/channel-gateway:0.23.3-1@sha256:5ae447d92a798b5c5c041c69e212ef759d3cbd628f5cf6455deaf8a3dfe9c5b1
 
 FROM ${CHANNELS_IMAGE} AS channels
 
