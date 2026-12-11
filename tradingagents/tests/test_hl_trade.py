@@ -77,6 +77,7 @@ class StandInClawUp:
 
     def __init__(self):
         self.seen = []
+        self.agents = []
         self.wallet = (200, {"address": ADDRESS, "provider": "mock"})
         self.sign = (200, {"signature": SIGNATURE, "decisions": [{"mandate": "trade"}]})
         outer = self
@@ -94,11 +95,13 @@ class StandInClawUp:
                 self.wfile.write(data)
 
             def do_GET(self):
+                outer.agents.append(self.headers.get("User-Agent"))
                 outer.seen.append(("GET", self.path, self.headers.get("Authorization"), None))
                 self.answer(*outer.wallet)
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                outer.agents.append(self.headers.get("User-Agent"))
                 outer.seen.append(("POST", self.path, self.headers.get("Authorization"), body))
                 self.answer(*outer.sign)
 
@@ -131,6 +134,13 @@ class ClawUpCase(unittest.TestCase):
 
 
 class TalksToClawUp(ClawUpCase):
+    def test_every_call_names_the_shim_not_python(self):
+        # Cloudflare refuses Python's default user agent (error 1010).
+        t.wallet_address()
+        t.clawup("POST", "/api/v1/runtime/wallet/sign", {})
+        self.assertEqual(self.clawup.agents, [t.USER_AGENT, t.USER_AGENT])
+        self.assertNotIn("python", t.USER_AGENT.lower())
+
     def test_the_wallet_is_asked_for_with_the_gateway_token(self):
         self.assertEqual(t.wallet_address(), ADDRESS)
         self.assertEqual(self.clawup.seen[0][:3], ("GET", "/api/v1/runtime/wallet", "Bearer gw-token"))

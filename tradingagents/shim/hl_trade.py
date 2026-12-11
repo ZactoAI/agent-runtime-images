@@ -41,6 +41,9 @@ EXCHANGE_HOST = "api.hyperliquid.xyz"
 BASE_URL = f"https://{EXCHANGE_HOST}"
 SLIPPAGE = 0.05
 CLAWUP_API_URL = os.environ.get("CLAWUP_API_URL", "https://api.clawup.org").rstrip("/")
+# Sent on every call to ClawUp. Cloudflare in front of ClawUp's API refuses
+# Python's default (Python-urllib/3.x) with 403 "error code: 1010".
+USER_AGENT = "clawup-tradingagents-shim"
 CRYPTO_QUOTES = ("-USD", "-USDT", "-USDC")
 # The Hyperliquid account traded for. Empty: the agent's wallet's own account
 # (the owner deposits into it). Or the owner's own address, after approving
@@ -114,7 +117,7 @@ def clawup(method: str, path: str, body: dict | None = None) -> dict:
     req = urllib.request.Request(
         f"{CLAWUP_API_URL}{path}",
         data=None if body is None else json.dumps(body).encode(),
-        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json", "User-Agent": USER_AGENT},
         method=method,
     )
     try:
