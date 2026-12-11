@@ -27,7 +27,7 @@ permissions:
 env:
   SHIM_REVISION: shim9
   # hermes/: bump to release a new build of the same upstream version.
-  HERMES_REVISION: nonroot1
+  HERMES_REVISION: nonroot2
 
 jobs:
   tradingagents:
@@ -128,8 +128,8 @@ jobs:
           # OpenShell refuses a workload that starts as root: the image must
           # start as hermes, with its home, and run what it is given.
           got=$(docker run --rm "$candidate" 'echo "$(id -u):$(id -g) $HOME"')
-          if [ "$got" != "10000:10000 /opt/data" ]; then
-            echo "::error::the image starts as '$got', not '10000:10000 /opt/data'"
+          if [ "$got" != "1000:1000 /opt/data" ]; then
+            echo "::error::the image starts as '$got', not '1000:1000 /opt/data'"
             exit 1
           fi
           docker push "$candidate"
