@@ -9,7 +9,9 @@
 #
 # This image is the same Hermes, with `hermes` renumbered to uid and gid 1000. It
 # starts as `hermes` (home /opt/data), with `/bin/bash -c` as entrypoint, so
-# ClawUp's provisioner gives it its bootstrap as the command.
+# ClawUp's provisioner gives it its bootstrap as the command. Its workdir stays the
+# stock image's, /opt/hermes: OpenShell refuses a mount at or above a workload's
+# workdir, and /opt/data is its home, its disk and the stock image's VOLUME.
 ARG HERMES_VERSION=v0.23.3
 FROM nousresearch/hermes-agent:${HERMES_VERSION}
 
@@ -26,7 +28,7 @@ RUN set -eu; \
     fi
 
 ENV HOME=/opt/data
-WORKDIR /opt/data
+WORKDIR /opt/hermes
 USER 1000:1000
 ENTRYPOINT ["/bin/bash", "-c"]
 CMD []
