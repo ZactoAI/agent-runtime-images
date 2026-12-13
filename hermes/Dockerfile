@@ -14,7 +14,7 @@
 # above a workload's workdir (/opt/data is its home, its disk and the stock image's
 # VOLUME), and requires the workdir to be writable by the workload's user (the stock
 # /opt/hermes, Hermes's code, belongs to root and stays so).
-ARG HERMES_VERSION=v0.23.3
+ARG HERMES_VERSION=v1.0.3
 FROM nousresearch/hermes-agent:${HERMES_VERSION}
 
 USER root
@@ -27,6 +27,8 @@ RUN set -eu; \
     usermod -u 1000 -g 1000 hermes; \
     chown -R 1000:1000 /opt/data; \
     install -d -o 1000 -g 1000 -m 0755 /opt/workspace; \
+    # The stock entrypoint reads the uid hermes was built with (1.0+).
+    if [ -f /etc/hermes/build-uid ]; then echo 1000 > /etc/hermes/build-uid; fi; \
     if find / -xdev \( -uid 10000 -o -gid 10000 \) -print -quit | grep -q .; then \
       echo "files still owned by uid or gid 10000" >&2; exit 1; \
     fi
