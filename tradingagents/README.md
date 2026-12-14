@@ -14,7 +14,7 @@ Upstream publishes no registry image, so it is built here:
 # from a clone of this repo):
 docker build \
   --build-arg TA_VERSION=v0.7.1 \
-  -t clawup/tradingagents:0.7.1-shim12 \
+  -t clawup/tradingagents:0.7.1-shim13 \
   -f Dockerfile .
 
 # GHCR publish: merge to main or dispatch publish-runtime-image (see repo workflow)
@@ -69,76 +69,85 @@ Mattermost. The image embeds [channel-gateway](https://github.com/AttestX/channe
 It adds about 700 MB to the image (uncompressed) and about 300 MiB of memory while a chat app
 is connected.
 
-## Trading on Hyperliquid
+## Acting on Hyperliquid
 
-The agent trades only under a trading mandate its owner bound to it; with none, it analyses
-and places no order. The analysis always comes first: a chat message such as "sell my ETH"
-starts an analysis, and the trade follows its rating, not the message. Each finished analysis
-of a crypto ticker quoted in dollars (`BTC-USD`, `ETH-USDT`, ...) places at most one order on
-that coin's Hyperliquid perpetual:
+The agent acts on Hyperliquid only under the mandates its owner bound to it; with none, it
+analyses and does nothing there. What it does is planned by its own model, the one the
+analysis uses, and nothing in the agent decides what is allowed: Zacto signs each step only if
+every bound mandate allows it.
 
-| Rating | Position held | What it does |
-|---|---|---|
-| Buy (or Overweight) | none or a long | buys the order amount |
-| Buy | a short | closes the short, reduce-only, at most the order amount |
-| Sell (or Underweight) | a long | closes the long, reduce-only, at most the order amount |
-| Sell | none or a short | nothing: the agent does not open shorts |
-| Anything else | | nothing |
+- **After each analysis** (of any ticker), the model is given the end of the report, the
+  rating, the account and the mandates, and plans what to do, if anything. "sell my ETH"
+  starts an analysis, and what follows comes from it.
+- **On the owner's instruction**: `trade <what to do>` (also `交易 …`, `operar …`) in chat,
+  for example `trade short 0.01 BTC at 3x with a stop at 100000`. `trade status` (or `trade`
+  alone) shows how the latest plan went. One plan runs at a time.
 
-The agent does not re-implement its mandates: Zacto decides every order against every mandate
-bound to the agent when it signs (limits, the day's total, venues), and the agent shows Zacto's
-refusal. Before each trade the agent reads the mandates bound to it from Zacto
-(`GET /api/v1/runtime/mandates`, with its gateway token) for two things only, worked out by
-`trading_plan` in `shim/hl_trade.py`. A trading mandate is one made from the `trade-limit`
-template ("Trade listed symbols"), or a combined mandate with a `trade-limit` part:
+A plan (`shim/ta_plan.py`, run with TradingAgents' own Python so it uses the same provider and
+model through TradingAgents' client factory) is a list of steps, each a call to the official
+SDK's `Exchange` (`hyperliquid-python-sdk`): any of its methods (`action_methods` in
+`shim/hl_trade.py`: orders of every type and side, batches with take-profit and stop-loss,
+modifies, cancels, leverage, isolated margin, spot, moves between spot and perps, transfers,
+sub-accounts, vaults, staking, account settings), `raw` for an exchange action as Hyperliquid's
+API takes it (approving an agent key by its address, among others), and `wait` between steps,
+so a TWAP is timed orders with a price (Hyperliquid's own TWAP states no price, so its value
+can't be read, and Zacto refuses it). Not offered: the SDK's `approve_agent`, which would make a
+key inside the agent, and `set_expires_after`, which is not an action. The model is shown the
+account (perps, positions with leverage, spot balances, open orders, and the mid price, size
+step and maximum leverage of every coin it holds, has orders in or is asked about), the mandates
+in force with the sentence each enforces, and the methods' signatures.
 
-- **Order amount**: the smallest per-order limit (`max_order_cents`) of the trading mandates.
-  With no trading mandate bound, the agent does not trade.
-- **Network**: Hyperliquid testnet (`api.hyperliquid-testnet.xyz`) when the trading mandates
-  that list venues list only the testnet host; mainnet (`api.hyperliquid.xyz`) otherwise. The
-  SDK signs for the network its base URL names, so an order, the balances and a withdrawal are
-  all on that network.
+`hl_trade.py run [--testnet]` (in the SDK's venv, `/opt/hl`) checks the whole plan first (at
+most 20 steps, waits at most 6 hours in all), then runs it step by step: sizes and prices are
+rounded as Hyperliquid takes them, and the first step that is refused or fails stops the rest.
+Each step's outcome is a line of the reply. The run goes on in the background: a streamed reply
+waits up to 10 minutes for it, one that is not streamed 90 seconds, and `trade status` shows
+the rest.
+
+Before each plan the agent reads its mandates from Zacto (`GET /api/v1/runtime/mandates`, with
+its gateway token), worked out by `trading_plan` in `shim/hl_trade.py`:
+
+- **The mandates in force** (not revoked), shown to the model with their summaries and state.
+- **Network**: Hyperliquid testnet (`api.hyperliquid-testnet.xyz`) when the mandates that list
+  venues list only the testnet host; mainnet (`api.hyperliquid.xyz`) otherwise. The SDK signs
+  for the network its base URL names, so the plan, the balances and a withdrawal are all on
+  that network.
+- **Largest order**, shown on the panel: the smallest per-order limit (`max_order_cents`) of
+  the `trade-limit` mandates.
 - When the mandates cannot be read (Zacto unreachable, an error answer, an answer that is not
-  the list), nothing is traded and the reply says so.
-
-A close is one order of at most the order amount, so a mandate's cap on one order also holds
-for it; a larger position is closed further by the next analyses, and the reply says how much
-is still open. The agent never changes leverage. Each order is a limit order (IOC, 5%
-through the mid price, as the SDK's market orders are), so its value is stated up front. Code:
-`shim/hl_trade.py`, run with the Hyperliquid Python SDK in its own venv (`/opt/hl`), as
-`hl_trade.py order --ticker T --rating R --usd N [--testnet]`.
+  the list), nothing is done and the reply says so.
 
 A coin named on its own in chat (`BTC`, `btc`, `比特币`, `Bitcoin`) is analysed as the coin in
-dollars (`BTC-USD`), so it can be traded; a ticker may sit right against Chinese text
-(`如何交易BTC吗`).
+dollars (`BTC-USD`); a ticker may sit right against Chinese text (`如何交易BTC吗`).
 
 | Env | Meaning |
 |---|---|
 | `CLAWUP_API_URL` | Where the agent reads its mandates and asks Zacto to sign. Default `https://api.zacto.org` |
-| `TA_HL_ACCOUNT` | The Hyperliquid account traded for, e.g. your MetaMask address. Approve the agent's wallet as an API wallet of it first (Hyperliquid app → More → API); it then signs orders for that account and cannot withdraw. Default: the agent's wallet's own account |
+| `TA_HL_ACCOUNT` | The Hyperliquid account acted for, e.g. your MetaMask address. Approve the agent's wallet as an API wallet of it first (Hyperliquid app → More → API); it then signs that account's L1 actions (orders, leverage, …) and cannot withdraw. Default: the agent's wallet's own account |
+| `TA_PYTHON` | TradingAgents' Python, which runs the planner. Default `/opt/venv/bin/python` |
 
 No key is in the image. Zacto keeps a server wallet for each agent (opened by Zacto on the
-agent's first `GET /api/v1/runtime/wallet`), and signs for it only orders that every mandate
-bound to it allows. Zacto holds no logic of any app's: the agent's panel is the one place for
-its balances, funding (the owner sends USDC to the address on Hyperliquid; it lands in perps,
-where the agent trades) and withdrawals.
+agent's first `GET /api/v1/runtime/wallet`), and signs for it only what every mandate bound to
+it allows. Zacto holds no logic of any app's: the agent's panel is the one place for its
+balances, funding (the owner sends USDC to the address on Hyperliquid; it lands in perps) and
+withdrawals.
 
-An order is built by the official SDK (`hyperliquid-python-sdk`'s `Exchange`: `market_open`, and
-`market_close` for a close). The SDK signs with a local key, so it is given a remote signer
-(`RemoteSigner` in `shim/hl_trade.py`) and signs every order through it. Each order is:
+The SDK signs with a local key, so it is given a remote signer (`RemoteSigner` in
+`shim/hl_trade.py`), and the SDK's two signing functions are pointed at it while a plan runs:
+`sign_l1_action` for an L1 action (orders, cancels, leverage, …) and `sign_inner` for a
+user-signed one (transfers, moves between spot and perps, settings). Each signature is:
 
 1. **sent to Zacto to sign** (`POST /api/v1/runtime/wallet/sign`, with the agent's gateway
-   token). Hyperliquid has only a hash of the action signed, so the request carries the action
-   itself. Zacto checks with trusted-rail that it hashes to what is signed and types it as the
-   order it is, asks every mandate bound to the agent, and signs only if all of them allow it.
-   The agent asks no mandate itself, so an order counts once;
+   token). For an L1 action Hyperliquid has only a hash signed, so the request carries the
+   action itself, and Zacto checks with trusted-rail that it hashes to what is signed; a
+   user-signed action is typed data with its fields in it. Zacto types it as the action it is,
+   asks every mandate bound to the agent, and signs only if all of them allow it. The agent
+   asks no mandate itself, so an action counts once;
 2. **posted** to `/exchange` of the network's API by the SDK.
 
-Anything else the SDK would sign (withdrawals, transfers) is refused by the signer, and by
-Zacto: funds move only by the owner's approval, from the panel. Zacto signs a testnet
-order only where its trusted-rail reads testnet orders (trusted-rail#29); elsewhere it refuses
-it, and the reply shows the refusal. `wallet` (or `钱包`) in chat shows the agent's wallet and what it will
-do.
+What the mandates refuse is not signed, and the reply says so. Withdrawals can still go by the
+owner's approval, from the panel. `wallet` (or `钱包`) in chat shows the agent's wallet and its
+mandates.
 
 ## The owner's panel
 
@@ -152,12 +161,13 @@ the console's item types (`text`, `value`, `copy`, `input`, `toggle`, `button`).
 - **Reading** (`"panel": {"locale": "zh" | "en" | "es"}`), in three sections:
   - **Wallet** (named "Hyperliquid testnet" when the mandates trade there): the address to
     fund (copy); its USDC in perps, and what is withdrawable when that differs; spot USDC only
-    when there is some, noting that the agent trades from perps (a withdrawal can send it); its
+    when there is some, noting that the agent can move funds between spot and perps; its
     positions and other spot coins; how to fund it; and how the latest withdrawal went.
-  - **Trading**, read only: what the agent does after its next analysis (the amount and the
-    network), the order amount and the mandate it comes from, and that Zacto checks each order
-    against every bound mandate; or that no trading mandate is bound, so it does not trade; or
-    that the mandates cannot be read.
+  - **Trading**, read only: that the agent's model plans what to do after each analysis and on
+    the owner's instructions (and on which network), the largest order and the mandate it
+    comes from when a `trade-limit` mandate is bound, and that Zacto checks each step against
+    every bound mandate; or that no mandate is bound, so it does nothing; or that the mandates
+    cannot be read.
   - **Withdraw**, when the wallet trades for its own account.
 - **`before_delete`**: a top-level string in the reading answer, set while the agent's own
   wallet still holds anything on the network the panel shows: USDC worth at least $0.01 (perps
@@ -209,7 +219,7 @@ docker run -d --name ta-e2e \
   -e OPENCLAW_STATE_DIR=/home/appuser/.tradingagents \
   -e OPENCLAW_GATEWAY_TOKEN=e2e-token -e MOCK_KEY=mock-key \
   -p 127.0.0.1:18788:18789 \
-  clawup/tradingagents:0.7.1-shim12 \
+  clawup/tradingagents:0.7.1-shim13 \
   sh -lc "TA_MODE='compatible' TA_LLM_PROVIDER='' TA_QUICK_MODEL='mock-model' \
 TA_DEEP_MODEL='mock-model' TA_BACKEND_URL='http://host.docker.internal:9999/v1' \
 TA_API_KEY_ENV='MOCK_KEY' TA_API_KEY_RAW=\"\${MOCK_KEY:-}\" \
