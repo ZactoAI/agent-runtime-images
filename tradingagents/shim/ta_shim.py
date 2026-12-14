@@ -805,9 +805,9 @@ PANEL_TEXT = {
         "Tu propia dirección en Hyperliquid, como la de MetaMask.",
     ),
     "withdraw_help": (
-        "从合约账户在 Hyperliquid 上转出，不经过任何链，也不需要 gas。每次提取都要你在 Zacto 里批准，Agent 自己无法转出资金。Hyperliquid 可能对一个账户的第一笔转出一次性收取 1 USDC。",
-        "Sent from perps on Hyperliquid: no chain and no gas. You approve each withdrawal in Zacto; the agent cannot move funds on its own. Hyperliquid may charge 1 USDC, once, on an account's first transfer out.",
-        "Se envía desde perpetuos en Hyperliquid: sin cadena ni gas. Apruebas cada retiro en Zacto; el agente no puede mover fondos por su cuenta. Hyperliquid puede cobrar 1 USDC, una vez, en la primera transferencia de salida de una cuenta.",
+        "在 Hyperliquid 上转出：合约账户够就从合约账户转，否则从现货账户转。不经过任何链，也不需要 gas。每次提取都要你在 Zacto 里批准，Agent 自己无法转出资金。Hyperliquid 可能对一个账户的第一笔转出一次性收取 1 USDC。",
+        "Sent on Hyperliquid, from perps when they cover it, else from spot: no chain and no gas. You approve each withdrawal in Zacto; the agent cannot move funds on its own. Hyperliquid may charge 1 USDC, once, on an account's first transfer out.",
+        "Se envía en Hyperliquid, desde perpetuos si alcanzan, si no desde spot: sin cadena ni gas. Apruebas cada retiro en Zacto; el agente no puede mover fondos por su cuenta. Hyperliquid puede cobrar 1 USDC, una vez, en la primera transferencia de salida de una cuenta.",
     ),
     "bad_amount": (
         "请输入大于 0、最多 6 位小数的金额。",
@@ -834,6 +834,16 @@ PANEL_TEXT = {
         "从 Agent 在 Hyperliquid 测试网的合约账户转出 {amount} USDC 到 {to}。",
         "Send {amount} USDC from the agent's perps on Hyperliquid testnet to {to}.",
         "Enviar {amount} USDC de los perpetuos del agente en la testnet de Hyperliquid a {to}.",
+    ),
+    "summary_withdraw_spot": (
+        "从 Agent 的 Hyperliquid 现货账户转出 {amount} USDC 到 {to}。",
+        "Send {amount} USDC from the agent's spot balance on Hyperliquid to {to}.",
+        "Enviar {amount} USDC del saldo spot del agente en Hyperliquid a {to}.",
+    ),
+    "summary_withdraw_spot_testnet": (
+        "从 Agent 在 Hyperliquid 测试网的现货账户转出 {amount} USDC 到 {to}。",
+        "Send {amount} USDC from the agent's spot balance on Hyperliquid testnet to {to}.",
+        "Enviar {amount} USDC del saldo spot del agente en la testnet de Hyperliquid a {to}.",
     ),
     "status_pending": ("等待你批准：{what}", "Waiting for your approval: {what}", "Esperando tu aprobación: {what}"),
     "status_sent": ("已完成：{what}", "Done: {what}", "Hecho: {what}"),
@@ -1023,7 +1033,7 @@ def panel_view(locale: str) -> dict:
     if held is not None and own:
         sections.append({"title": t("withdraw"), "items": [
             {"type": "input", "id": "amount", "label": t("amount"), "kind": "number",
-             "placeholder": t("up_to", amount=hl_trade.shown(held["withdrawable"]))},
+             "placeholder": t("up_to", amount=hl_trade.shown(withdrawable(held)))},
             {"type": "input", "id": "to", "label": t("to"), "kind": "address", "placeholder": "0x…",
              "help": t("to_help")},
             {"type": "button", "action": "withdraw", "label": t("withdraw"), "inputs": ["amount", "to"],
@@ -1036,6 +1046,12 @@ def panel_view(locale: str) -> dict:
         if warning:
             panel["before_delete"] = warning
     return panel
+
+
+def withdrawable(held: dict) -> int:
+    """The most one withdrawal can send, in millionths of USDC: it comes from
+    perps (what is not margin) or from spot, whichever holds more."""
+    return max(held["withdrawable"], held["spot_usdc"])
 
 
 def panel_act(action: str, inputs: dict, locale: str) -> tuple[int, dict]:
@@ -1060,12 +1076,23 @@ def panel_act(action: str, inputs: dict, locale: str) -> tuple[int, dict]:
         if to.lower() == address.lower():
             return 400, {"message": t("self_to")}
         held = hl_trade.holdings(address, testnet=testnet)
-        if hl_trade.micro(amount) > held["withdrawable"]:
-            return 400, {"message": t("over", amount=hl_trade.shown(held["withdrawable"]))}
+        wanted = hl_trade.micro(amount)
+        # From perps when they cover it, else from spot: one balance, one
+        # approval. Hyperliquid sends either to an address on Hyperliquid.
+        if wanted <= held["withdrawable"]:
+            source = "perps"
+        elif wanted <= held["spot_usdc"]:
+            source = "spot"
+        else:
+            return 400, {"message": t("over", amount=hl_trade.shown(withdrawable(held)))}
         now = int(time.time() * 1000)
-        kind = "withdraw_testnet" if testnet else "withdraw"
+        kind = ("withdraw" if source == "perps" else "withdraw_spot") + ("_testnet" if testnet else "")
         values = {"amount": amount, "to": to.lower()}
-        signed, typed = hl_trade.usd_send(to, amount, now, testnet=testnet)
+        if source == "perps":
+            signed, typed = hl_trade.usd_send(to, amount, now, testnet=testnet)
+        else:
+            token = hl_trade.usdc_token(testnet=testnet)
+            signed, typed = hl_trade.spot_send(to, token, amount, now, testnet=testnet)
         approval_id = hl_trade.ask_approval(typed, tr(locale, f"summary_{kind}", **values))
     except hl_trade.Refused as exc:
         return 502, {"message": t("failed", reason=str(exc)[:300])}

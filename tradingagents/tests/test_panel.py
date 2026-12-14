@@ -31,6 +31,7 @@ OWNER = "0x" + "Cd" * 20
 SIGNATURE = "0x" + "11" * 64 + "1b"
 APPROVAL = "0123456789abcdef0123456789abcdef"
 NOWHERE = "http://127.0.0.1:9"  # nothing listens
+USDC_ID = "0x" + "6d" * 16
 
 
 def trade_limit(name="hl-trading-test", order=5000, venues=()):
@@ -55,6 +56,8 @@ class StandIns:
         self.spot = {"balances": [{"coin": "USDC", "total": "3.5", "hold": "0.5"},
                                   {"coin": "HYPE", "total": "2.0", "hold": "0"},
                                   {"coin": "PURR", "total": "0.0", "hold": "0"}]}
+        self.spot_meta = {"tokens": [{"name": "HYPE", "tokenId": "0x" + "ab" * 16},
+                                     {"name": "USDC", "tokenId": USDC_ID}], "universe": []}
         self.exchange = {"status": "ok", "response": {"type": "default"}}
         outer = self
 
@@ -90,7 +93,8 @@ class StandIns:
                 if self.path == "/api/v1/runtime/wallet/approvals":
                     self.answer(201, {"id": APPROVAL, "expires_at": int(time.time()) + 600})
                 elif self.path == "/info":
-                    self.answer(200, outer.perps if body["type"] == "clearinghouseState" else outer.spot)
+                    self.answer(200, {"clearinghouseState": outer.perps, "spotMeta": outer.spot_meta}.get(
+                        body["type"], outer.spot))
                 elif self.path == "/exchange":
                     self.answer(200, outer.exchange)
                 else:
@@ -385,6 +389,37 @@ class MovesFundsByApproval(PanelCase):
         self.assertEqual(self.stand.posted("/api/v1/runtime/wallet/approvals"), [])
         self.assertEqual(shim.panel_act("burn", {}, "en")[0], 400)
 
+    def test_from_spot_when_perps_do_not_cover_it(self):
+        # All of it in spot, as a wallet funded by a spot transfer holds it.
+        self.stand.perps = {"marginSummary": {"accountValue": "0.0"}, "withdrawable": "0.0", "assetPositions": []}
+        self.stand.spot = {"balances": [{"coin": "USDC", "total": "20.0", "hold": "0.0"}]}
+        placeholders = [i.get("placeholder") for i in self.items(shim.panel_view("en")) if i.get("id") == "amount"]
+        self.assertEqual(placeholders, ["Up to 20"])
+        status, answer = self.withdraw("20")
+        self.assertEqual((status, answer["approval"]), (200, APPROVAL))
+        (asked,) = self.stand.posted("/api/v1/runtime/wallet/approvals")
+        typed = asked["typed_data"]
+        self.assertEqual(typed["primaryType"], "HyperliquidTransaction:SpotSend")
+        self.assertEqual(typed["message"]["token"], f"USDC:{USDC_ID}")
+        self.assertEqual(typed["message"]["amount"], "20")
+        self.assertIn("spot balance", asked["summary"])
+        self.stand.decision = {"status": "approved", "signature": SIGNATURE, "expires_at": 0}
+        self.wait_for("sent")
+        (sent,) = self.stand.posted("/exchange")
+        self.assertEqual(sent["action"]["type"], "spotSend")
+        self.assertEqual({k: sent["action"][k] for k in typed["message"]}, typed["message"])
+        # Over both balances: the larger is what can be sent.
+        self.assertIn("20", self.withdraw("20.5")[1]["message"])
+
+    def test_spot_without_usdc_in_the_metadata_asks_nothing(self):
+        self.stand.perps = {"marginSummary": {"accountValue": "0.0"}, "withdrawable": "0.0", "assetPositions": []}
+        self.stand.spot = {"balances": [{"coin": "USDC", "total": "20.0", "hold": "0.0"}]}
+        self.stand.spot_meta = {"tokens": [], "universe": []}
+        status, answer = self.withdraw("5")
+        self.assertEqual(status, 502)
+        self.assertIn("names no USDC", answer["message"])
+        self.assertEqual(self.stand.posted("/api/v1/runtime/wallet/approvals"), [])
+
     def test_on_testnet(self):
         self.on_testnet()
         status, answer = self.withdraw()
@@ -513,6 +548,17 @@ class AsTheSdkSigns(unittest.TestCase):
         self.assertEqual(action, {"type": "usdSend", "signatureChainId": "0x66eee", "hyperliquidChain": "Testnet",
                                   "destination": OWNER.lower(), "amount": "5.5", "time": 1732000000000})
         self.same(typed, user_signed_payload("HyperliquidTransaction:UsdSend", USD_SEND_SIGN_TYPES, dict(action)))
+
+
+    def test_spot_send(self):
+        # As the SDK's spot_transfer builds it on testnet (is_mainnet False).
+        from hyperliquid.utils.signing import SPOT_TRANSFER_SIGN_TYPES, user_signed_payload
+        action, typed = t.spot_send(OWNER, f"USDC:{USDC_ID}", "20", 1732000000000, testnet=True)
+        self.assertEqual(action, {"type": "spotSend", "signatureChainId": "0x66eee", "hyperliquidChain": "Testnet",
+                                  "destination": OWNER.lower(), "token": f"USDC:{USDC_ID}", "amount": "20",
+                                  "time": 1732000000000})
+        self.same(typed, user_signed_payload("HyperliquidTransaction:SpotSend", SPOT_TRANSFER_SIGN_TYPES,
+                                             dict(action)))
 
 
 if __name__ == "__main__":

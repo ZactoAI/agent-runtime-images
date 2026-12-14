@@ -364,6 +364,34 @@ def usd_send(destination: str, amount: str, time_ms: int, testnet: bool = False)
     ], action)
 
 
+def usdc_token(testnet: bool = False) -> str:
+    """USDC as spotSend names it ("USDC:<tokenId>"), from the network's spot
+    metadata: mainnet and testnet give it different ids."""
+    meta = hyperliquid("/info", {"type": "spotMeta"}, testnet=testnet)
+    tokens = meta.get("tokens") if isinstance(meta, dict) else None
+    for token in tokens or []:
+        if isinstance(token, dict) and token.get("name") == "USDC" and token.get("tokenId"):
+            return f"USDC:{token['tokenId']}"
+    raise Refused("Hyperliquid's spot metadata names no USDC")
+
+
+def spot_send(destination: str, token: str, amount: str, time_ms: int, testnet: bool = False) -> tuple[dict, dict]:
+    """(action, typed data) sending `amount` of spot `token` from the wallet
+    to `destination` on Hyperliquid, mainnet or testnet (the SDK's
+    spot_transfer)."""
+    action = {
+        "type": "spotSend", "signatureChainId": SIGNATURE_CHAIN_ID, "hyperliquidChain": "Testnet" if testnet else "Mainnet",
+        "destination": destination.lower(), "token": token, "amount": amount, "time": time_ms,
+    }
+    return action, user_signed("HyperliquidTransaction:SpotSend", [
+        {"name": "hyperliquidChain", "type": "string"},
+        {"name": "destination", "type": "string"},
+        {"name": "token", "type": "string"},
+        {"name": "amount", "type": "string"},
+        {"name": "time", "type": "uint64"},
+    ], action)
+
+
 def post_signed(action: dict, nonce: int, signature: str) -> None:
     """Posts a signed user action to `/exchange` of the network it names
     (`hyperliquidChain`); Refused with Hyperliquid's reason unless it

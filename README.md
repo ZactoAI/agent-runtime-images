@@ -13,7 +13,7 @@ in this repo. This repo builds the one that needs a Zacto-baked gateway shim
 |---|---|---|
 | **openclaw** | `ghcr.io/openclaw/openclaw:2026.11.6` (catalog; Compose has a separate fallback) | Upstream open source — pulled directly, not built here |
 | **hermes** | `nousresearch/hermes-agent:v0.23.3`; with mandates `ghcr.io/zactoai/hermes-agent:0.23.3-nonroot2` (uid 1000) | Upstream open source, pulled directly; the non-root build for agents with mandates is **built here** — `hermes/` |
-| **tradingagents** | `ghcr.io/zactoai/tradingagents:0.7.1-shim11` (current catalog) | **Built here** — `tradingagents/` (upstream v0.7.1 + Zacto gateway shim) |
+| **tradingagents** | `ghcr.io/zactoai/tradingagents:0.7.1-shim12` (current catalog) | **Built here** — `tradingagents/` (upstream v0.7.1 + Zacto gateway shim) |
 
 The Python gateway adapter here is distinct from the Rust `trusted-shim` node
 service. It does not schedule containers or generate policy proofs.
@@ -36,7 +36,7 @@ tradingagents/
 
 - **Local / box builds** (optional development tags):
   `clawup/<runtime>:<upstream-version>-shim<N>`, e.g.
-  `clawup/tradingagents:0.7.1-shim11`.
+  `clawup/tradingagents:0.7.1-shim12`.
 - **GHCR publishes**: `ghcr.io/<repository-owner>/<runtime>:<upstream-version>-shim<N>`
   (same suffix). The Zacto catalog entry in `backend/bot_runtimes.json` and
   the `Makefile` target in Zacto must carry the **same tag** — bump them
