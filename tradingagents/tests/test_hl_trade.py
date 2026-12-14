@@ -1,50 +1,45 @@
-"""Tests for trading on Hyperliquid after an analysis (shim/hl_trade.py): what
-the mandates make the agent trade, its orders, the network, and the wallet
-chat commands. Stdlib only: the SDK and the Privy CLI are not needed, and
-nothing reaches the network."""
+"""Tests for acting on Hyperliquid (shim/hl_trade.py, shim/ta_plan.py and the
+shim's trade jobs): what the mandates tell the agent, how a plan is checked,
+rounded and run with every signature by Zacto, and the chat commands. Stdlib
+only, but for the SDK tests at the end (they run where the SDK is); nothing
+reaches the network."""
 
 import importlib.util
 import json
 import os
 import shutil
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SHIM_DIR = Path(__file__).resolve().parent.parent / "shim"
 sys.path.insert(0, str(SHIM_DIR))
 import hl_trade as t  # noqa: E402
+import ta_plan  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("ta_shim", SHIM_DIR / "ta_shim.py")
 shim = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(shim)
 
+METHODS = {"order": "(name, is_buy, sz, limit_px, order_type, reduce_only=False)",
+           "update_leverage": "(leverage, name, is_cross=True)", "usd_class_transfer": "(amount, to_perp)"}
 
-class Ratings(unittest.TestCase):
-    def test_only_dollar_crypto_trades(self):
+
+class Tickers(unittest.TestCase):
+    def test_a_dollar_crypto_ticker_names_its_coin(self):
         self.assertEqual(t.coin_of("BTC-USD"), "BTC")
         self.assertEqual(t.coin_of("eth-usdt"), "ETH")
         self.assertEqual(t.coin_of("SOL-USDC"), "SOL")
-        for ticker in ("NVDA", "ETH-BTC", "600519.SS", "-USD", ""):
+        for ticker in ("NVDA", "-USD", "", None):
             self.assertIsNone(t.coin_of(ticker), ticker)
 
-    def test_the_rating_sets_the_side(self):
-        self.assertEqual(t.side_of("Buy"), "buy")
-        self.assertEqual(t.side_of("**Overweight** (conviction: high)"), "buy")
-        self.assertEqual(t.side_of("SELL"), "sell")
-        self.assertEqual(t.side_of("Underweight"), "sell")
-        for rating in ("Hold", None, "", "Not a buy"):
-            self.assertIsNone(t.side_of(rating), rating)
 
-
-class Orders(unittest.TestCase):
-    def test_size_rounds_down_to_the_step(self):
-        self.assertEqual(t.order_size(100, 97000.5, 5), 0.00103)
-        self.assertEqual(t.order_size(5, 97000.5, 3), 0.0)
-
+class Signing(unittest.TestCase):
     def test_the_payload_keeps_the_key_order(self):
         import base64
         action = {"type": "order", "orders": [{"a": 0, "b": True, "p": "1", "s": "1", "r": False,
@@ -67,33 +62,92 @@ class Orders(unittest.TestCase):
         self.assertEqual(t.allowed_by({"decisions": [{"mandate": "a"}, {"mandate": "b"}]}), "allowed by a, b")
         self.assertEqual(t.allowed_by({}), "allowed")
 
+    def test_typed_data_as_json(self):
+        self.assertEqual(t.jsonable({"a": [b"\x01\xff"], "b": 1}), {"a": ["0x01ff"], "b": 1})
 
-class Positions(unittest.TestCase):
-    def test_what_a_rating_does_with_the_position(self):
-        self.assertEqual(t.plan("buy", 0), "open_long")
-        self.assertEqual(t.plan("buy", 0.5), "open_long")
-        self.assertEqual(t.plan("buy", -0.5), "close_short")
-        self.assertEqual(t.plan("sell", 0.5), "close_long")
 
-    def test_a_sell_never_opens_a_short(self):
-        for held in (0, 0.0, -0.5, -10):
-            self.assertIsNone(t.plan("sell", held), held)
+class Plans(unittest.TestCase):
+    """check_plan: a step is a method of the SDK's Exchange, raw or wait;
+    nothing decides here what is allowed."""
 
-    def test_what_an_answer_filled(self):
-        ok = {"status": "ok", "response": {"data": {"statuses": [{"filled": {"totalSz": "0.1", "avgPx": "97000"}}]}}}
-        self.assertEqual(t.filled(ok), (0.1, 97000.0))
+    def test_any_exchange_method_raw_and_wait(self):
+        steps = [{"method": "update_leverage", "args": {"leverage": 5, "name": "BTC"}},
+                 {"method": "order", "args": {"name": "BTC", "is_buy": False, "sz": 0.01, "limit_px": 1,
+                                              "order_type": {"limit": {"tif": "Gtc"}}}},
+                 {"method": "wait", "args": {"seconds": 60}},
+                 {"method": "raw", "args": {"action": {"type": "setReferrer", "code": "X"}}}]
+        self.assertEqual([n for n, _ in t.check_plan(steps, METHODS)], ["update_leverage", "order", "wait", "raw"])
+        self.assertEqual(t.check_plan([], METHODS), [])
+
+    def test_what_is_not_a_step(self):
+        for step in ({"method": "post"}, {"method": "approve_agent"}, {"args": {}}, {"method": "order", "args": []},
+                     {"method": "raw", "args": {"action": {}}}, {"method": "wait", "args": {"seconds": 0}},
+                     {"method": "wait", "args": {"seconds": True}}, "order"):
+            with self.assertRaises(t.Refused, msg=step):
+                t.check_plan([step], METHODS)
+        with self.assertRaises(t.Refused):
+            t.check_plan([{"method": "wait", "args": {"seconds": 1}}] * (t.MAX_STEPS + 1), METHODS)
+        with self.assertRaises(t.Refused):
+            t.check_plan([{"method": "wait", "args": {"seconds": t.MAX_WAIT_SECONDS}}] * 2, METHODS)
+        with self.assertRaises(t.Refused):
+            t.check_plan({"method": "order"}, METHODS)
+
+    def test_the_exchange_methods_a_plan_may_call(self):
+        class Api:
+            def post(self, path, payload): ...
+
+        class Exchange(Api):
+            def order(self, name, is_buy, sz): ...
+            def set_expires_after(self, expires_after): ...
+            def approve_agent(self, name=None): ...
+            def _post_action(self, action, signature, nonce): ...
+            def noop(self): ...
+
+        self.assertEqual(t.action_methods(Exchange, Api), {"order": "(name, is_buy, sz)", "noop": "()"})
+
+
+class Rounding(unittest.TestCase):
+    def test_sizes_and_prices_as_hyperliquid_takes_them(self):
+        self.assertEqual(t.size(0.0012345, 4), 0.0012)
+        self.assertEqual(t.size(0.3, 1), 0.3)
+        self.assertEqual(t.price(97123.456, 5, False), 97123.0)
+        self.assertEqual(t.price(0.000123456, 0, True), 0.00012346)
+        self.assertEqual(t.price(3.14159, 2, False), 3.1416)
+
+    def test_every_order_in_a_plan_is_rounded(self):
+        steps_of = {"BTC": (5, False), "PURR/USDC": (0, True)}.get
+        args = {"order_requests": [
+            {"coin": "BTC", "is_buy": True, "sz": 0.0123456, "limit_px": 97123.456,
+             "order_type": {"trigger": {"triggerPx": 90123.456, "isMarket": True, "tpsl": "sl"}}},
+            {"coin": "PURR/USDC", "sz": 10.7, "limit_px": 0.123456789},
+            {"coin": "UNKNOWN", "sz": 0.123456789}], "grouping": "normalTpsl"}
+        out = t.tidy(args, steps_of)
+        self.assertEqual(out["order_requests"][0]["sz"], 0.01234)
+        self.assertEqual(out["order_requests"][0]["limit_px"], 97123.0)
+        self.assertEqual(out["order_requests"][0]["order_type"]["trigger"]["triggerPx"], 90123.0)
+        self.assertEqual(out["order_requests"][1], {"coin": "PURR/USDC", "sz": 10.0, "limit_px": 0.12346})
+        self.assertEqual(out["order_requests"][2]["sz"], 0.123456789)
+        self.assertEqual(t.tidy({"name": "BTC", "sz": 0.0123456, "px": None}, steps_of), {"name": "BTC", "sz": 0.01234, "px": None})
+
+
+class Outcomes(unittest.TestCase):
+    def test_what_an_answer_did(self):
+        fills = {"status": "ok", "response": {"data": {"statuses": [
+            {"filled": {"totalSz": "0.1", "avgPx": "97000"}}, {"resting": {"oid": 7}}]}}}
+        self.assertEqual(t.outcome(fills), (True, "filled 0.1 at 97000; resting, order 7"))
         error = {"status": "ok", "response": {"data": {"statuses": [{"error": "Insufficient margin"}]}}}
-        self.assertEqual(t.filled(error), "Insufficient margin")
-        self.assertEqual(t.filled({"status": "err", "response": "bad nonce"}), "bad nonce")
-        self.assertEqual(t.filled(None), "None")
+        self.assertEqual(t.outcome(error), (False, "error: Insufficient margin"))
+        self.assertEqual(t.outcome({"status": "err", "response": "bad nonce"}), (False, "bad nonce"))
+        self.assertEqual(t.outcome({"status": "ok", "response": {"type": "default"}}), (True, "done"))
+        self.assertEqual(t.outcome(None)[0], False)
 
 
 TESTNET, MAINNET = t.TESTNET_HOST, t.EXCHANGE_HOST
 
 
-def trade_limit(name="hl-trading-test", order=5000, venues=()):
+def trade_limit(name="hl-trading-test", order=5000, venues=(), revoked=False):
     """A trade-limit mandate as Zacto's GET /api/v1/runtime/mandates answers it."""
-    return {"name": name, "template": "trade-limit", "revoked": False, "summary": "s",
+    return {"name": name, "template": "trade-limit", "revoked": revoked, "summary": "s",
             "params": {"symbols": [], "venues": list(venues), "max_order_cents": order, "daily_limit_cents": 20000},
             "state": {"day": 0, "traded": 0}}
 
@@ -102,18 +156,22 @@ def plan_of(*mandates):
     return t.trading_plan({"mandates": list(mandates)})
 
 
-class Plans(unittest.TestCase):
-    """trading_plan: the order amount and the network, from the mandates."""
+class Mandates(unittest.TestCase):
+    """trading_plan: the mandates in force, the order limit shown, and the network."""
 
-    def test_no_trading_mandate_no_order(self):
-        self.assertEqual(plan_of(), {"usd": None, "testnet": False, "by": [], "error": None})
-        tools = {"name": "tools", "template": "tool-allowlist", "params": {"tools": []}}
-        self.assertIsNone(plan_of(tools)["usd"])
+    def test_no_mandate(self):
+        self.assertEqual(plan_of(), {"mandates": [], "usd": None, "testnet": False, "by": [], "error": None})
+        self.assertEqual(plan_of(trade_limit(revoked=True))["mandates"], [])
 
-    def test_one_trade_limit_sets_the_amount(self):
-        self.assertEqual(plan_of(trade_limit()), {"usd": 50, "testnet": False, "by": ["hl-trading-test"], "error": None})
+    def test_the_mandates_in_force_as_the_planner_sees_them(self):
+        tools = {"name": "tools", "template": "tool-allowlist", "params": {"tools": []}, "summary": "t"}
+        plan = plan_of(trade_limit(), tools, trade_limit("gone", revoked=True))
+        self.assertEqual(plan["mandates"], [
+            {"name": "hl-trading-test", "summary": "s", "state": {"day": 0, "traded": 0}},
+            {"name": "tools", "summary": "t", "state": None}])
+        self.assertEqual((plan["usd"], plan["by"]), (50, ["hl-trading-test"]))
 
-    def test_the_smallest_order_limit_wins(self):
+    def test_the_smallest_order_limit_is_shown(self):
         plan = plan_of(trade_limit("big", order=10000), trade_limit("small", order=2550))
         self.assertEqual((plan["usd"], plan["by"]), (25.5, ["small"]))
 
@@ -121,12 +179,15 @@ class Plans(unittest.TestCase):
         combined = {"name": "combo", "parts": [
             {"template": "rate-limit", "params": {"max": 3}},
             {"template": "trade-limit", "params": {"venues": [TESTNET], "max_order_cents": 1500}}]}
-        self.assertEqual(plan_of(combined), {"usd": 15, "testnet": True, "by": ["combo"], "error": None})
+        plan = plan_of(combined)
+        self.assertEqual((plan["usd"], plan["testnet"], plan["by"]), (15, True, ["combo"]))
 
     def test_testnet_when_the_venues_list_only_testnet(self):
         self.assertTrue(plan_of(trade_limit(venues=[TESTNET]))["testnet"])
         self.assertTrue(plan_of(trade_limit(venues=["API.Hyperliquid-Testnet.xyz"]))["testnet"])
         self.assertTrue(plan_of(trade_limit("a", venues=[TESTNET]), trade_limit("b"))["testnet"])
+        account = {"name": "acct", "template": "exchange-account", "params": {"actions": ["x"], "venues": [TESTNET]}}
+        self.assertTrue(plan_of(account)["testnet"])
 
     def test_mainnet_otherwise(self):
         self.assertFalse(plan_of(trade_limit())["testnet"])  # no venues: any host
@@ -134,12 +195,14 @@ class Plans(unittest.TestCase):
         self.assertFalse(plan_of(trade_limit(venues=[MAINNET, TESTNET]))["testnet"])
         # Conflicting venues: mainnet, and Zacto refuses what a mandate does not allow.
         self.assertFalse(plan_of(trade_limit("a", venues=[TESTNET]), trade_limit("b", venues=[MAINNET]))["testnet"])
+        # A revoked mandate's venues do not count.
+        self.assertFalse(plan_of(trade_limit("a", venues=[TESTNET], revoked=True), trade_limit("b"))["testnet"])
 
-    def test_an_answer_that_cannot_be_read_places_nothing(self):
+    def test_an_answer_that_cannot_be_read_does_nothing(self):
         for answer in (None, [], {}, {"mandates": None}, {"mandates": "x"}, {"mandates": [1]}):
             plan = t.trading_plan(answer)
             self.assertTrue(plan["error"], answer)
-            self.assertIsNone(plan["usd"], answer)
+            self.assertEqual(plan["mandates"], [], answer)
 
 
 class Networks(unittest.TestCase):
@@ -156,126 +219,70 @@ class Networks(unittest.TestCase):
         self.assertEqual((action["hyperliquidChain"], typed["message"]["hyperliquidChain"]), ("Testnet", "Testnet"))
         self.assertEqual(action["signatureChainId"], t.SIGNATURE_CHAIN_ID)
 
-    def test_the_order_command_takes_the_network(self):
+    def test_the_run_command_takes_the_network_and_the_plan(self):
         import io
         from contextlib import redirect_stdout
-        from unittest import mock
         calls = []
-        with mock.patch.object(t, "place", lambda *a: calls.append(a) or {"ok": True, "message": "m"}):
+
+        def run_plan(steps, testnet, say):
+            say('{"step": "order"}')
+            calls.append((steps, testnet))
+            return {"ok": True, "message": "m"}
+
+        with mock.patch.object(t, "run_plan", run_plan):
             for extra in ([], ["--testnet"]):
-                with redirect_stdout(io.StringIO()) as out:
-                    t.main(["order", "--ticker", "ETH-USD", "--rating", "Buy", "--usd", "50"] + extra)
-                self.assertEqual(json.loads(out.getvalue()), {"ok": True, "message": "m"})
-        self.assertEqual(calls, [("ETH-USD", "Buy", 50.0, False), ("ETH-USD", "Buy", 50.0, True)])
-        from contextlib import redirect_stderr
-        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
-            t.main(["order", "--ticker", "ETH-USD", "--rating", "Sell", "--usd", "50", "--shorts"])
+                with redirect_stdout(io.StringIO()) as out, mock.patch("sys.stdin", io.StringIO('{"steps": [1]}')):
+                    t.main(["run"] + extra)
+                self.assertEqual([json.loads(x) for x in out.getvalue().splitlines()],
+                                 [{"step": "order"}, {"ok": True, "message": "m"}])
+        self.assertEqual(calls, [([1], False), ([1], True)])
 
 
-def answer(size, px=100.0):
-    return {"status": "ok", "response": {"data": {"statuses": [{"filled": {"totalSz": str(size), "avgPx": str(px)}}]}}}
+class Planner(unittest.TestCase):
+    """ta_plan.py: what the model is asked, and how its answer is read."""
+
+    def test_the_answer_is_one_json_object(self):
+        plan = {"steps": [{"method": "order", "args": {"name": "BTC"}}], "note": "short BTC"}
+        for text in (json.dumps(plan), "Here:\n```json\n" + json.dumps(plan) + "\n```", "ok " + json.dumps(plan) + " done"):
+            self.assertEqual(ta_plan.read_plan(text), {"ok": True, "steps": plan["steps"], "note": "short BTC"}, text)
+        self.assertEqual(ta_plan.read_plan('{"steps": [], "note": "nothing"}'), {"ok": True, "steps": [], "note": "nothing"})
+        for text in ("Final Decision: BUY", "{not json}", '{"steps": "x"}', "[1]"):
+            self.assertFalse(ta_plan.read_plan(text)["ok"], text)
+        self.assertEqual(ta_plan.read_plan('{"steps": [1, {"method": "noop"}]}')["steps"], [{"method": "noop"}])
+
+    def test_a_content_list_is_read_as_text(self):
+        class Answer:
+            content = [{"type": "text", "text": "{\"steps\""}, {"type": "text", "text": ": []}"}]
+        self.assertEqual(ta_plan.text_of(Answer()), '{"steps": []}')
+        self.assertEqual(ta_plan.text_of("x"), "x")
+
+    def test_the_prompt_shows_the_account_mandates_methods_and_the_task(self):
+        ask = {"context": {"account": ADDRESS}, "mandates": [{"name": "m", "summary": "This agent may"}],
+               "methods": METHODS, "instruction": "short 0.01 BTC"}
+        (role, system), (human_role, human) = ta_plan.prompt(ask)
+        self.assertEqual((role, human_role), ("system", "human"))
+        self.assertIn("signed only if every one of the owner's mandates allows it", system)
+        shown = json.loads(human.split("\n\n")[0])
+        self.assertEqual(shown, {"account": {"account": ADDRESS}, "mandates": ask["mandates"], "methods": METHODS})
+        self.assertTrue(human.endswith("The owner asks: short 0.01 BTC"))
+        ask = {**ask, "instruction": None, "analysis": {"ticker": "ETH-USD", "date": "2026-12-01", "rating": "Sell",
+                                                        "report": "x" * 20000 + "the end"}}
+        human = ta_plan.prompt(ask)[1][1]
+        self.assertIn("An analysis of ETH-USD for 2026-12-01 has finished with the rating Sell.", human)
+        self.assertTrue(human.endswith("the end"))
+        self.assertLess(len(human), 20000)
 
 
-class StandInSdk:
-    """hyperliquid.info.Info and hyperliquid.exchange.Exchange, as `place` uses them."""
-
-    def __init__(self, held=0.0, mid=100.0, answers=None):
-        self.held, self.mid, self.answers, self.sent, self.urls = held, mid, list(answers or []), [], []
-        sdk = self
-
-        class Info:
-            def __init__(self, base_url, *_a, **_k):
-                sdk.urls.append(("info", base_url))
-
-            def meta(self):
-                return {"universe": [{"name": "ETH", "szDecimals": 2}]}
-
-            def user_state(self, _address):
-                return {"assetPositions": [{"position": {"coin": "ETH", "szi": str(sdk.held)}}] if sdk.held else []}
-
-            def all_mids(self):
-                return {"ETH": str(sdk.mid)}
-
-        class Exchange:
-            def __init__(self, wallet, base_url, *_a, **_k):
-                self.wallet = wallet
-                sdk.urls.append(("exchange", base_url))
-
-            def _send(self, *call):
-                sdk.sent.append(call)
-                result = sdk.answers.pop(0)
-                if isinstance(result, Exception):
-                    raise result
-                self.wallet.why = "allowed by trade"
-                return result
-
-            def market_open(self, coin, is_buy, sz, px, slippage):
-                return self._send("open", coin, is_buy, sz)
-
-            def market_close(self, coin, sz, px, slippage):
-                return self._send("close", coin, sz)
-
-        exchange = type(sys)("hyperliquid.exchange")
-        exchange.Exchange, exchange.sign_l1_action = Exchange, None
-        info = type(sys)("hyperliquid.info")
-        info.Info = Info
-        self.modules = {"hyperliquid": type(sys)("hyperliquid"), "hyperliquid.exchange": exchange,
-                        "hyperliquid.info": info}
-
-    def place(self, rating, usd, testnet=False):
-        from unittest import mock
-        with mock.patch.dict(sys.modules, self.modules), \
-                mock.patch.object(t, "wallet_address", lambda: ADDRESS), \
-                mock.patch.object(t, "trading_account", lambda: ADDRESS):
-            return t.place("ETH-USD", rating, usd, testnet)
-
-
-class Places(unittest.TestCase):
-    def test_a_buy_opens_a_long_in_one_order(self):
-        sdk = StandInSdk(answers=[answer(0.25)])
-        self.assertEqual(sdk.place("Buy", 25), {"ok": True, "message": "bought 0.25 ETH at 100 (allowed by trade)"})
-        self.assertEqual(sdk.sent, [("open", "ETH", True, 0.25)])
-
-    def test_a_sell_closes_the_long_in_one_order_of_at_most_the_amount(self):
-        sdk = StandInSdk(held=0.6, answers=[answer(0.25)])
-        self.assertEqual(sdk.place("Sell", 25), {"ok": True, "message": "closed the long: 0.25 ETH at 100 "
-                                                 "(allowed by trade); 0.35 ETH is still open, for the next analyses"})
-        self.assertEqual(sdk.sent, [("close", "ETH", 0.25)])
-        small = StandInSdk(held=0.1, answers=[answer(0.1)])
-        self.assertEqual(small.place("Sell", 25)["message"], "closed the long: 0.1 ETH at 100 (allowed by trade)")
-        self.assertEqual(small.sent, [("close", "ETH", 0.1)])
-
-    def test_zactos_refusal_is_said(self):
-        sdk = StandInSdk(held=0.6, answers=[t.Refused("refused by the mandate \"trade\": daily limit")])
-        self.assertEqual(sdk.place("Sell", 25), {"ok": False, "message": "refused by the mandate \"trade\": daily limit"})
-
-    def test_a_sell_with_no_long_places_nothing(self):
-        for held in (0.0, -0.3):
-            sdk = StandInSdk(held=held)
-            result = sdk.place("Sell", 25)
-            self.assertEqual(result["ok"], True)
-            self.assertIn("no ETH long to close (this agent does not open shorts)", result["message"])
-            self.assertEqual(sdk.sent, [])
-
-    def test_on_the_network_it_is_given(self):
-        sdk = StandInSdk(answers=[answer(0.25)])
-        self.assertEqual(sdk.place("Buy", 25)["message"], "bought 0.25 ETH at 100 (allowed by trade)")
-        self.assertEqual(sdk.urls, [("info", t.BASE_URL), ("exchange", t.BASE_URL)])
-        sdk = StandInSdk(answers=[answer(0.25)])
-        self.assertEqual(sdk.place("Buy", 25, testnet=True)["message"],
-                         "bought 0.25 ETH at 100 on testnet (allowed by trade)")
-        self.assertEqual(sdk.urls, [("info", t.TESTNET_URL), ("exchange", t.TESTNET_URL)])
-
-    def test_a_buy_closes_a_short(self):
-        sdk = StandInSdk(held=-0.3, answers=[answer(0.25)])
-        self.assertEqual(sdk.place("Buy", 25)["message"], "closed the short: 0.25 ETH at 100 (allowed by trade); "
-                                                          "0.05 ETH is still open, for the next analyses")
-        self.assertEqual(sdk.sent, [("close", "ETH", 0.25)])
-
-    def test_an_order_the_exchange_did_not_fill(self):
-        bad = {"status": "ok", "response": {"data": {"statuses": [{"error": "Insufficient margin"}]}}}
-        sdk = StandInSdk(answers=[bad])
-        self.assertEqual(sdk.place("Buy", 25), {"ok": False, "message": "Hyperliquid did not fill the order: Insufficient margin"})
+class ChatCommands(unittest.TestCase):
+    def test_trade_instructions_and_status(self):
+        self.assertEqual(shim.trade_command("trade short 0.01 BTC at 3x"), ("plan", "short 0.01 BTC at 3x"))
+        self.assertEqual(shim.trade_command("/trade: set ETH leverage to 5"), ("plan", "set ETH leverage to 5"))
+        self.assertEqual(shim.trade_command("交易：做空 0.01 BTC"), ("plan", "做空 0.01 BTC"))
+        self.assertEqual(shim.trade_command("Operar comprar ETH"), ("plan", "comprar ETH"))
+        for text in ("trade", "trade status", "Trade status.", "交易 状态", "trade?"):
+            self.assertEqual(shim.trade_command(text), ("status", ""), text)
+        for text in ("analyze BTC-USD", "trade-off of NVDA", "trades BTC", "how do I trade"):
+            self.assertIsNone(shim.trade_command(text), text)
 
 
 ADDRESS = "0x" + "ab" * 20
@@ -403,17 +410,23 @@ class TalksToZacto(ZactoCase):
     def test_the_wallet_reply(self):
         reply = shim.wallet_reply("status")
         self.assertIn(ADDRESS, reply)
-        self.assertIn("No trading mandate is bound, so the agent does not trade.", reply)
+        self.assertIn("No mandate is bound, so the agent does nothing on Hyperliquid.", reply)
         self.zacto.mandates = (200, {"mandates": [trade_limit(venues=[TESTNET])]})
         reply = shim.wallet_reply("status")
-        self.assertIn("at most one order of up to $50: a Buy buys (or closes a short), a Sell closes the long. "
-                      "It does not open shorts. On Hyperliquid testnet.", reply)
-        self.assertIn("Order amount: $50 (mandate hl-trading-test).", reply)
-        self.assertIn("Zacto checks each order against every mandate", reply)
+        self.assertIn("the agent's model plans what to do on Hyperliquid testnet: any order", reply)
+        self.assertIn("Each step is signed only if every bound mandate allows it.", reply)
+        self.assertIn("Largest order: $50 (mandate hl-trading-test).", reply)
+        self.assertIn("Zacto checks each step against every mandate", reply)
         self.assertIn("its own account on Hyperliquid testnet", reply)
+        # A mandate with no order limit still lets the agent act; no amount is shown.
+        self.zacto.mandates = (200, {"mandates": [{"name": "acct", "template": "exchange-account", "revoked": False,
+                                                   "params": {"actions": ["createSubAccount"], "venues": []}}]})
+        reply = shim.wallet_reply("status")
+        self.assertIn("the agent's model plans what to do on Hyperliquid:", reply)
+        self.assertNotIn("Largest order", reply)
         self.zacto.mandates = (503, {"error": "MANDATE_UNAVAILABLE", "message": "The mandates cannot be read"})
         reply = shim.wallet_reply("status")
-        self.assertIn("cannot be read from Zacto, so it places no order", reply)
+        self.assertIn("cannot be read from Zacto, so it does nothing", reply)
 
     def test_the_mandates_are_asked_for_with_the_gateway_token(self):
         self.zacto.mandates = (200, {"mandates": [trade_limit()]})
@@ -439,72 +452,158 @@ class TalksToZacto(ZactoCase):
             self.assertIsNone(shim.wallet_command(text), text)
 
 
-class AfterAnalysis(ZactoCase):
-    """The shim's trade after an analysis: by the mandates, through hl_trade.py
-    in the SDK's venv (a stand-in here, which prints what it was given)."""
+class Planning(ZactoCase):
+    """The shim's trade jobs: the mandates, the account, the planner (a
+    stand-in for TradingAgents' Python) and the run (a stand-in for the SDK's
+    venv), each given and recorded here."""
 
     def setUp(self):
         super().setUp()
-        self.old_python = shim.HL_PYTHON
+        self.old = (*self.old, shim.HL_PYTHON, shim.TA_PYTHON)
         self.tmp = tempfile.mkdtemp(prefix="hl-python-")
-        self.fake = os.path.join(self.tmp, "python")
-        self.calls = os.path.join(self.tmp, "calls")
-        self.answer('{"ok": true, "message": "bought"}')
-        shim.HL_PYTHON = self.fake
+        shim.HL_PYTHON, shim.TA_PYTHON = self.script("hl"), self.script("ta")
+        shim._METHODS.clear()
+        self.plan('{"ok": true, "steps": [{"method": "order", "args": {"name": "BTC"}}], "note": "short BTC"}')
+        self.run_answers('{"step": "order", "ok": true, "message": "filled 0.01 at 97000 (allowed by trade)"}',
+                         '{"ok": true, "message": "1 of 1 steps done"}')
+        self.context = mock.patch.object(shim.hl_trade, "account_context",
+                                         lambda account, testnet=False, coins=None: {"account": account,
+                                                                                     "coins": coins, "testnet": testnet})
+        self.context.start()
 
     def tearDown(self):
-        shim.HL_PYTHON = self.old_python
+        self.context.stop()
+        shim.HL_PYTHON, shim.TA_PYTHON = self.old[3:]
+        self.old = self.old[:3]
         shutil.rmtree(self.tmp, ignore_errors=True)
         super().tearDown()
 
-    def answer(self, line):
-        with open(self.fake, "w") as f:
-            f.write(f'#!/bin/sh\necho "$@" >> {self.calls}\ncat <<\'EOF\'\n{line}\nEOF\n')
-        os.chmod(self.fake, 0o755)
+    def script(self, name):
+        """A stand-in python: it records its arguments and stdin, and prints
+        the lines set for its command."""
+        path = os.path.join(self.tmp, name)
+        with open(path, "w") as f:
+            f.write(f'#!/bin/sh\nshift\ncmd="$1"\necho "$@" >> {self.tmp}/{name}.args\n'
+                    f'cat > {self.tmp}/{name}.$cmd.in\ncat {self.tmp}/{name}.$cmd.out 2>/dev/null\n')
+        os.chmod(path, 0o755)
+        return path
 
-    def args(self):
+    def out(self, name, cmd, *lines):
+        with open(os.path.join(self.tmp, f"{name}.{cmd}.out"), "w") as f:
+            f.write("\n".join(lines) + "\n")
+
+    def plan(self, line):
+        self.out("ta", "", line)  # ta_plan.py takes no command: its "$1" is empty
+
+    def run_answers(self, *lines):
+        self.out("hl", "run", *lines)
+        self.out("hl", "methods", json.dumps({"ok": True, "methods": METHODS}))
+
+    def given(self, name, cmd):
         try:
-            with open(self.calls) as f:
-                return [line.split()[1:] for line in f.read().splitlines()]
+            with open(os.path.join(self.tmp, f"{name}.{cmd}.in")) as f:
+                return json.loads(f.read() or "null")
+        except FileNotFoundError:
+            return None
+
+    def args(self, name):
+        try:
+            with open(os.path.join(self.tmp, f"{name}.args")) as f:
+                return [line.split() for line in f.read().splitlines()]
         except FileNotFoundError:
             return []
 
-    def run_of(self, ticker, decision):
-        run = shim.Run(ticker, "2026-11-25")
-        run.decision = decision
-        return run
+    def job(self, **ask):
+        job = shim.TradeJob("test")
+        shim._plan_and_run(job, **ask)
+        return job
 
-    def test_only_crypto_and_only_under_a_trading_mandate(self):
-        self.assertIsNone(shim._trade(self.run_of("NVDA", "Buy")))
-        self.assertIn("rating is Hold", shim._trade(self.run_of("BTC-USD", "Hold")))
-        self.assertEqual(shim._trade(self.run_of("BTC-USD", "Buy")),
-                         "not traded: No trading mandate is bound, so the agent does not trade. "
-                         "Bind one (Trade listed symbols) to the agent to let it trade.")
-        self.assertEqual(self.args(), [])
-        self.zacto.mandates = (200, {"mandates": [trade_limit()]})
-        self.assertEqual(shim._trade(self.run_of("BTC-USD", "Buy")), "bought")
-        self.assertEqual(self.args(), [["order", "--ticker", "BTC-USD", "--rating", "Buy", "--usd", "50"]])
+    def test_no_mandate_no_plan(self):
+        job = self.job(instruction="short BTC")
+        self.assertEqual(job.text(), "not traded: No mandate is bound, so the agent does nothing on Hyperliquid. "
+                                     "Bind one (Trade listed symbols, for one) to the agent to let it act.")
+        self.assertEqual((self.args("ta"), self.args("hl")), ([], []))
 
-    def test_the_mandate_sets_the_amount_and_the_network(self):
-        self.zacto.mandates = (200, {"mandates": [trade_limit(order=5025, venues=[TESTNET])]})
-        shim._trade(self.run_of("ETH-USD", "Sell"))
-        self.assertEqual(self.args(), [["order", "--ticker", "ETH-USD", "--rating", "Sell", "--usd", "50.25",
-                                        "--testnet"]])
-
-    def test_nothing_runs_when_the_mandates_cannot_be_read(self):
+    def test_mandates_that_cannot_be_read_do_nothing(self):
         self.zacto.mandates = (404, {})
-        result = shim._trade(self.run_of("ETH-USD", "Buy"))
-        self.assertTrue(result.startswith("not traded: The agent's mandates cannot be read from Zacto"), result)
-        self.assertEqual(self.args(), [])
+        self.assertTrue(self.job(instruction="x").text().startswith("not traded: The agent's mandates cannot be read"))
+        self.assertEqual(self.args("ta"), [])
 
-    def test_a_refusal_is_said(self):
+    def test_an_instruction_is_planned_and_run(self):
+        self.zacto.mandates = (200, {"mandates": [trade_limit(venues=[TESTNET])]})
+        job = self.job(instruction="short 0.01 BTC at 3x")
+        self.assertEqual(job.status, "done")
+        self.assertEqual(job.text(), "short BTC\n✓ order: filled 0.01 at 97000 (allowed by trade)\n"
+                                     "1 of 1 steps done on testnet")
+        asked = self.given("ta", "")
+        self.assertEqual(asked["instruction"], "short 0.01 BTC at 3x")
+        self.assertEqual(asked["context"], {"account": ADDRESS, "coins": ["BTC"], "testnet": True})
+        self.assertEqual(asked["mandates"], [{"name": "hl-trading-test", "summary": "s",
+                                              "state": {"day": 0, "traded": 0}}])
+        self.assertEqual(asked["methods"], METHODS)
+        self.assertEqual(self.given("hl", "run"), {"steps": [{"method": "order", "args": {"name": "BTC"}}]})
+        self.assertEqual(self.args("hl"), [["methods"], ["run", "--testnet"]])
+
+    def test_after_an_analysis_the_report_is_planned_on(self):
         self.zacto.mandates = (200, {"mandates": [trade_limit()]})
-        self.answer('{"ok": false, "message": "refused by the mandate \\"trade\\""}')
-        run = self.run_of("ETH-USD", "Sell")
-        run.trade = shim._trade(run)
-        self.assertEqual(run.trade, "not traded: refused by the mandate \"trade\"")
-        run.status = "done"
-        self.assertIn("Hyperliquid: not traded", shim._result_text(run))
+        report = os.path.join(self.tmp, "report.md")
+        with open(report, "w") as f:
+            f.write("# ETH\nFinal Decision: Sell")
+        run = shim.Run("ETH-USD", "2026-12-01")
+        run.decision, run.report_path = "Sell", report
+        self.job(run=run)
+        asked = self.given("ta", "")
+        self.assertEqual(asked["analysis"], {"ticker": "ETH-USD", "date": "2026-12-01", "rating": "Sell",
+                                             "report": "# ETH\nFinal Decision: Sell"})
+        self.assertNotIn("instruction", asked)
+        self.assertEqual(asked["context"]["coins"], ["ETH"])
+        self.assertEqual(self.args("hl")[-1], ["run"])  # mainnet
+
+    def test_an_empty_plan_sends_nothing(self):
+        self.zacto.mandates = (200, {"mandates": [trade_limit()]})
+        self.plan('{"ok": true, "steps": [], "note": "Hold: nothing to do."}')
+        self.assertEqual(self.job(instruction="x").text(), "Hold: nothing to do.\nno action")
+        self.assertEqual(self.args("hl"), [["methods"]])
+
+    def test_no_plan_sends_nothing(self):
+        self.zacto.mandates = (200, {"mandates": [trade_limit()]})
+        self.plan('{"ok": false, "message": "the model\'s plan is not JSON"}')
+        self.assertEqual(self.job(instruction="x").text(), "not traded: no plan (the model's plan is not JSON)")
+        self.assertEqual(self.args("hl"), [["methods"]])
+
+    def test_a_refused_step_is_said(self):
+        self.zacto.mandates = (200, {"mandates": [trade_limit()]})
+        self.run_answers('{"step": "order", "ok": false, "message": "not signed: refused by the mandate \\"trade\\""}',
+                         '{"ok": false, "message": "0 of 1 steps done; the rest were not sent"}')
+        self.assertEqual(self.job(instruction="x").text(), "short BTC\n✗ order: not signed: refused by the mandate "
+                                                           "\"trade\"\n0 of 1 steps done; the rest were not sent")
+
+    def test_one_plan_at_a_time(self):
+        slot = shim.TradeSlot()
+        release = threading.Event()
+        with mock.patch.object(shim, "_plan_and_run", lambda job, **_: release.wait(5) and None):
+            first, started = slot.start("a", instruction="x")
+            self.assertTrue(started)
+            second, started = slot.start("b", instruction="y")
+            self.assertEqual((second, started), (first, False))
+            first.status = "done"
+            third, started = slot.start("c", instruction="z")
+            self.assertTrue(started)
+            self.assertIsNot(third, first)
+            release.set()
+
+    def test_the_analysis_result_shows_its_plan(self):
+        run = shim.Run("ETH-USD", "2026-12-01")
+        run.status, run.decision = "done", "Sell"
+        job = shim.TradeJob("analysis")
+        run.trade = job
+        self.assertIn("Hyperliquid: planning…", shim._result_text(run))
+        job.note, job.status, job.result = "Sell: close the long.", "done", "1 of 1 steps done"
+        job.lines.append("✓ market_close: filled 0.5 at 3000")
+        self.assertIn("Hyperliquid: Sell: close the long.\n✓ market_close: filled 0.5 at 3000\n1 of 1 steps done",
+                      shim._result_text(run))
+        run.trade = "not traded: another plan is still running (send 'trade status')"
+        self.assertIn("Hyperliquid: not traded: another plan", shim._result_text(run))
 
 
 try:
@@ -516,18 +615,35 @@ except ImportError:
 
 @unittest.skipUnless(HAVE_SDK, "needs hyperliquid-python-sdk (run with /opt/hl/bin/python)")
 class SignsForTheSdk(ZactoCase):
-    """The SDK's Exchange signs through RemoteSigner: Zacto is asked to sign,
-    with the action it hashes; nothing else is signed."""
+    """The SDK's Exchange signs through RemoteSigner: Zacto is asked to sign
+    every action, L1 (with the action it hashes) or user-signed (its typed
+    data); nothing is signed another way."""
 
     # A buy of 0.0125 BTC at 97000.5, and its connectionId (SDK 0.24.1).
     ACTION = {"type": "order", "orders": [{"a": 0, "b": True, "p": "97000.5", "s": "0.0125", "r": False,
                                            "t": {"limit": {"tif": "Gtc"}}}], "grouping": "na"}
     NONCE = 1732000000000
     HASH = "0xb2c52a2c3da723ee415cf4b41740dae1eefa8587e2051c1e6997d4c7304b3a13"
+    META = {"universe": [{"name": "BTC", "szDecimals": 5, "maxLeverage": 40}]}
+    SPOT = {"universe": [], "tokens": []}
 
     def setUp(self):
         super().setUp()
         self.signer = t.RemoteSigner(ADDRESS)
+
+    def exchange(self, url=t.BASE_URL):
+        import hyperliquid.exchange as sdk
+        ex = sdk.Exchange(self.signer, url, meta=self.META, spot_meta=self.SPOT, perp_dexs=[""])
+        self.posted = []
+        ex._post_action = lambda action, signature, nonce: self.posted.append((action, signature, nonce)) or {"status": "ok"}
+        return ex
+
+    def signing(self):
+        """The SDK's two signing functions pointed at the signer, as run_plan does."""
+        import hyperliquid.exchange as sdk_exchange
+        import hyperliquid.utils.signing as sdk_signing
+        return mock.patch.multiple(sdk_exchange, sign_l1_action=self.signer.sign_l1_action), \
+            mock.patch.multiple(sdk_signing, sign_inner=self.signer.sign_inner)
 
     def test_an_order_is_signed_by_zacto_with_its_action(self):
         import base64
@@ -541,21 +657,24 @@ class SignsForTheSdk(ZactoCase):
         self.assertEqual(json.loads(base64.b64decode(body["payload"])),
                          {"action": self.ACTION, "nonce": self.NONCE, "vaultAddress": None})
 
+    def test_any_l1_action_goes_to_zacto(self):
+        for action in ({"type": "cancel", "cancels": [{"a": 0, "o": 1}]},
+                       {**self.ACTION, "orders": self.ACTION["orders"] * 2},
+                       {"type": "updateLeverage", "asset": 0, "isCross": True, "leverage": 5}):
+            self.signer.sign_l1_action(self.signer, action, None, self.NONCE, None, True)
+        self.assertEqual(len(self.zacto.seen), 3)
+        with self.assertRaises(t.Refused):
+            self.signer.sign_l1_action(object(), self.ACTION, None, self.NONCE, None, True)
+        with self.assertRaises(t.Refused):
+            self.signer.sign_message(object())
+
     def test_testnet_is_signed_for_testnet(self):
-        # The SDK signs source "b" when its base URL is not its mainnet URL.
-        import hyperliquid.exchange as sdk
         from hyperliquid.utils import constants
         self.assertEqual((constants.MAINNET_API_URL, constants.TESTNET_API_URL), (t.BASE_URL, t.TESTNET_URL))
-        meta = {"universe": [{"name": "BTC", "szDecimals": 5, "maxLeverage": 40}]}
-        spot = {"universe": [], "tokens": []}
         for url, source in ((t.base_url(False), "a"), (t.base_url(True), "b")):
-            ex = sdk.Exchange(self.signer, url, meta=meta, spot_meta=spot, perp_dexs=[""])
-            ex._post_action = lambda action, signature, nonce: {"status": "ok"}
-            saved, sdk.sign_l1_action = sdk.sign_l1_action, self.signer.sign_l1_action
-            try:
-                ex.order("BTC", True, 0.0125, 97000.5, {"limit": {"tif": "Gtc"}})
-            finally:
-                sdk.sign_l1_action = saved
+            l1, inner = self.signing()
+            with l1, inner:
+                self.exchange(url).order("BTC", True, 0.0125, 97000.5, {"limit": {"tif": "Gtc"}})
             self.assertEqual(self.zacto.seen[-1][3]["typed_data"]["message"]["source"], source, url)
 
     def test_refused_by_a_mandate_says_why(self):
@@ -563,34 +682,77 @@ class SignsForTheSdk(ZactoCase):
         with self.assertRaisesRegex(t.Refused, "refused by the mandate"):
             self.signer.sign_l1_action(self.signer, self.ACTION, None, self.NONCE, None, True)
 
-    def test_only_one_order_is_signed(self):
-        for action in ({"type": "cancel", "cancels": []},
-                       {**self.ACTION, "orders": self.ACTION["orders"] * 2}):
-            with self.assertRaises(t.Refused):
-                self.signer.sign_l1_action(self.signer, action, None, self.NONCE, None, True)
-        # A withdrawal or transfer comes to sign_message.
-        with self.assertRaises(t.Refused):
-            self.signer.sign_message(object())
-        self.assertEqual(self.zacto.seen, [])
+    def test_a_user_signed_action_is_its_typed_data(self):
+        l1, inner = self.signing()
+        with l1, inner:
+            self.exchange(t.TESTNET_URL).usd_class_transfer(12.5, True)
+        (_, _, _, body), = self.zacto.seen
+        typed = body["typed_data"]
+        self.assertNotIn("payload", body)
+        self.assertEqual(typed["primaryType"], "HyperliquidTransaction:UsdClassTransfer")
+        self.assertEqual((typed["message"]["amount"], typed["message"]["toPerp"], typed["message"]["hyperliquidChain"]),
+                         ("12.5", True, "Testnet"))
+        (action, signature, nonce), = self.posted
+        self.assertEqual((action["type"], signature["v"], nonce), ("usdClassTransfer", 27, typed["message"]["nonce"]))
 
-    def test_the_sdk_signs_through_the_signer(self):
-        # The SDK's own order path, without Hyperliquid: _post_action is
-        # stubbed, so what it would post is what is checked.
-        import hyperliquid.exchange as sdk
-        meta = {"universe": [{"name": "BTC", "szDecimals": 5, "maxLeverage": 40}]}
-        spot = {"universe": [], "tokens": []}
-        ex = sdk.Exchange(self.signer, "https://api.hyperliquid.xyz", meta=meta, spot_meta=spot, perp_dexs=[""])
-        posted = []
-        ex._post_action = lambda action, signature, nonce: posted.append((action, signature)) or {"status": "ok"}
-        saved, sdk.sign_l1_action = sdk.sign_l1_action, self.signer.sign_l1_action
-        try:
-            ex.order("BTC", True, 0.0125, 97000.5, {"limit": {"tif": "Gtc"}})
-        finally:
-            sdk.sign_l1_action = saved
-        (action, signature), = posted
-        self.assertEqual(action["orders"][0]["p"], "97000.5")
-        self.assertEqual(signature["v"], 27)
-        self.assertEqual(len(self.zacto.seen), 1)
+    def test_a_raw_action_is_signed_by_its_kind(self):
+        l1, inner = self.signing()
+        with l1, inner:
+            ex = self.exchange()
+            t.send_raw(ex, {"type": "approveBuilderFee", "builder": "0x" + "cd" * 20, "maxFeeRate": "0.01%"}, True)
+            t.send_raw(ex, {"type": "setReferrer", "code": "ZACTO"}, True)
+        user, l1_body = self.zacto.seen[0][3], self.zacto.seen[1][3]
+        self.assertEqual(user["typed_data"]["primaryType"], "HyperliquidTransaction:ApproveBuilderFee")
+        self.assertEqual(user["typed_data"]["message"]["hyperliquidChain"], "Mainnet")
+        self.assertEqual(l1_body["typed_data"]["domain"]["name"], "Exchange")
+        self.assertIn("payload", l1_body)
+        self.assertEqual([a["type"] for a, _, _ in self.posted], ["approveBuilderFee", "setReferrer"])
+        self.assertEqual(self.posted[0][2], self.posted[0][0]["nonce"])
+
+    def test_a_plan_runs_until_a_step_is_refused(self):
+        lines = []
+        sent = []
+
+        class Ex:
+            def __init__(ex, wallet, base_url, account_address=None):
+                ex.wallet, ex.base_url, ex.vault_address, ex.expires_after = wallet, base_url, None, None
+                ex.info = type("Info", (), {"name_to_asset": lambda _s, n: {"BTC": 0}[n],
+                                            "asset_to_sz_decimals": {0: 5}})()
+
+            def update_leverage(ex, leverage, name, is_cross=True):
+                sent.append(("update_leverage", leverage, name))
+                return {"status": "ok", "response": {"type": "default"}}
+
+            def order(ex, name, is_buy, sz, limit_px, order_type, reduce_only=False):
+                sent.append(("order", name, sz, limit_px))
+                raise t.Refused("refused by the mandate \"trade\"")
+
+        steps = [{"method": "update_leverage", "args": {"leverage": 3, "name": "BTC"}},
+                 {"method": "order", "args": {"name": "BTC", "is_buy": False, "sz": 0.0123456, "limit_px": 97123.4,
+                                              "order_type": {"limit": {"tif": "Gtc"}}}},
+                 {"method": "order", "args": {"name": "BTC", "is_buy": True, "sz": 1, "limit_px": 1,
+                                              "order_type": {"limit": {"tif": "Gtc"}}}}]
+        import hyperliquid.exchange as sdk_exchange
+        with mock.patch.object(sdk_exchange, "Exchange", Ex), \
+                mock.patch.object(t, "action_methods", lambda *_: {"update_leverage": "", "order": ""}):
+            result = t.run_plan(steps, say=lines.append)
+        self.assertEqual(sent, [("update_leverage", 3, "BTC"), ("order", "BTC", 0.01234, 97123.0)])
+        self.assertEqual([json.loads(x) for x in lines], [
+            {"step": "update_leverage", "ok": True, "message": "done"},
+            {"step": "order", "ok": False, "message": "not signed: refused by the mandate \"trade\""}])
+        self.assertEqual(result, {"ok": False, "message": "1 of 3 steps done; the rest were not sent"})
+        # The SDK's own signing functions are put back.
+        self.assertIsNot(sdk_exchange.sign_l1_action, self.signer.sign_l1_action)
+
+    def test_the_methods_a_plan_may_call(self):
+        from hyperliquid.api import API
+        from hyperliquid.exchange import Exchange
+        methods = t.action_methods(Exchange, API)
+        for name in ("order", "bulk_orders", "market_open", "market_close", "cancel", "update_leverage",
+                     "update_isolated_margin", "usd_class_transfer", "usd_transfer", "approve_builder_fee"):
+            self.assertIn(name, methods)
+        for name in ("approve_agent", "set_expires_after", "post", "_post_action"):
+            self.assertNotIn(name, methods)
 
 
 if __name__ == "__main__":

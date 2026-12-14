@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -170,7 +171,7 @@ class Shows(PanelCase):
         self.assertEqual(next(i for i in items if i.get("label") == "Perps")["value"], "12.5 USDC")
         self.assertEqual(next(i for i in items if i.get("label") == "Withdrawable")["value"], "10.25 USDC")
         self.assertEqual(next(i for i in items if i.get("label") == "Spot")["value"], "3 USDC")  # 0.5 on hold
-        self.assertIn(shim._text("The agent trades from perps; spot USDC is not used.", "muted"), items)
+        self.assertIn(shim._text("The agent can move funds between spot and perps, as its mandates allow.", "muted"), items)
         self.assertEqual(next(i for i in items if i.get("label") == "Positions")["value"], "BTC 0.001")
         self.assertEqual(next(i for i in items if i.get("label") == "Other spot")["value"], "HYPE 2.0")
         self.assertTrue(any("lands in perps" in i.get("text", "") for i in items))
@@ -293,43 +294,43 @@ class Trading(PanelCase):
         self.stand.mandates = (200, {"mandates": [trade_limit()]})
         items = self.trading()
         self.assertEqual(items[0], shim._text(
-            "After each analysis of a crypto ticker quoted in dollars, at most one order of up to $50: a Buy buys "
-            "(or closes a short), a Sell closes the long. It does not open shorts. On Hyperliquid."))
-        self.assertEqual(items[1]["value"], "$50 (mandate hl-trading-test)")
+            "After each analysis, and when you instruct it in chat (\"trade …\"), the agent's model plans what to "
+            "do on Hyperliquid: any order (long, short, resting, take-profit, stop-loss), leverage, margin, spot, "
+            "moves between spot and perps. Each step is signed only if every bound mandate allows it."))
+        self.assertEqual((items[1]["label"], items[1]["value"]), ("Largest order", "$50 (mandate hl-trading-test)"))
         self.assertEqual(items[2], shim._text(
-            "Zacto checks each order against every mandate bound to the agent (limits, daily total, network) "
-            "and refuses what they don't allow.", "muted"))
+            "Zacto checks each step against every mandate bound to the agent (limits, daily total, network, symbols) "
+            "and refuses what they don't allow; the rest of that plan is then not sent.", "muted"))
         self.assertEqual(len(items), 3)
         self.assertFalse([i for i in items if i["type"] in ("input", "toggle", "button")])
         zh = self.trading("zh")
-        self.assertEqual(zh[0]["text"], "每次分析完以美元计价的加密货币后，最多下一笔不超过 $50 的订单：结论为买入时买入"
-                                        "（若持有空单，则平空）；结论为卖出时平掉多单。不开空单。在 Hyperliquid 上交易。")
-        self.assertEqual((zh[1]["label"], zh[1]["value"]), ("每笔金额", "$50（授权 hl-trading-test）"))
+        self.assertTrue(zh[0]["text"].startswith("每次分析结束后，以及你在聊天里用「交易 …」下指令时"), zh[0]["text"])
+        self.assertEqual((zh[1]["label"], zh[1]["value"]), ("单笔上限", "$50（授权 hl-trading-test）"))
 
     def test_on_testnet(self):
         self.on_testnet()
         panel = shim.panel_view("en")
         self.assertEqual(panel["sections"][0]["title"], "Wallet on Hyperliquid testnet")
-        self.assertTrue(self.section(panel, "Trading")[0]["text"].endswith("On Hyperliquid testnet."))
+        self.assertIn("plans what to do on Hyperliquid testnet:", self.section(panel, "Trading")[0]["text"])
         # Its balances are testnet's.
         perps = next(i for i in self.items(panel) if i.get("label") == "Perps")
         self.assertEqual(perps["value"], "12.5 USDC")
         self.assertTrue(any("on Hyperliquid testnet (Send" in i.get("text", "") for i in self.items(panel)))
         self.assertEqual(shim.panel_view("zh")["sections"][0]["title"], "Hyperliquid 测试网钱包")
 
-    def test_without_a_trading_mandate(self):
+    def test_without_a_mandate(self):
         self.assertEqual(self.trading(), [shim._text(
-            "No trading mandate is bound, so the agent does not trade. Bind one (Trade listed symbols) "
-            "to the agent to let it trade.", "warning")])
+            "No mandate is bound, so the agent does nothing on Hyperliquid. Bind one (Trade listed symbols, for one) "
+            "to the agent to let it act.", "warning")])
         self.assertEqual(self.trading("zh")[0]["text"],
-                         "没有绑定交易授权，Agent 不会交易。给它绑定一个交易授权（Trade listed symbols）后才会交易。")
+                         "没有绑定授权，Agent 不会在 Hyperliquid 上做任何操作。给它绑定授权（比如 Trade listed symbols）后才会操作。")
 
     def test_mandates_that_cannot_be_read(self):
         self.stand.mandates = (503, {"error": "MANDATE_UNAVAILABLE", "message": "The mandates cannot be read now"})
         (item,) = self.trading()
-        self.assertEqual(item, shim._text("The agent's mandates cannot be read from Zacto, so it places no order: "
+        self.assertEqual(item, shim._text("The agent's mandates cannot be read from Zacto, so it does nothing: "
                                           "The mandates cannot be read now", "error"))
-        self.assertTrue(self.trading("zh")[0]["text"].startswith("读不到这个 Agent 的授权，所以不会下单："))
+        self.assertTrue(self.trading("zh")[0]["text"].startswith("读不到这个 Agent 的授权，所以它什么都不做："))
 
 
 class MovesFundsByApproval(PanelCase):
@@ -499,13 +500,27 @@ class OverChat(PanelCase):
         status, answer = self.post({"messages": [], "panel": {"action": "save", "inputs": {"order_usd": "12"}}})
         self.assertEqual((status, answer["message"]), (400, "There is no such action."))
 
-    def test_a_trade_request_starts_an_analysis_whose_rating_decides(self):
+    def test_a_trade_request_starts_an_analysis_that_decides(self):
         status, answer = self.post({"messages": [{"role": "user", "content": "sell my ETH"}], "stream": False})
         self.assertEqual(status, 200)
         self.assertEqual(shim.SLOT.get().ticker, "ETH-USD")
         content = answer["choices"][0]["message"]["content"]
-        self.assertTrue(content.endswith("\nThe trade, if any, follows the analysis's rating."), content)
-        self.assertEqual(shim._trade_note(shim.Run("NVDA", "2026-11-20")), "")
+        self.assertTrue(content.endswith("\nWhat it does on Hyperliquid, if anything, follows the analysis, "
+                                         "within your mandates."), content)
+
+    def test_a_trade_instruction_is_planned_not_analyzed(self):
+        job = shim.TradeJob("instruction")
+        job.status, job.note, job.result = "done", "Short BTC.", "1 of 1 steps done"
+        with mock.patch.object(shim.TRADES, "start", lambda why, **ask: (job, True)) as _:
+            status, answer = self.post({"messages": [{"role": "user", "content": "trade short 0.01 BTC"}],
+                                        "stream": False})
+        self.assertEqual(status, 200)
+        self.assertIsNone(shim.SLOT.get())
+        self.assertEqual(answer["choices"][0]["message"]["content"], "Hyperliquid:\nShort BTC.\n1 of 1 steps done")
+        shim.TRADES.current = job
+        status, answer = self.post({"messages": [{"role": "user", "content": "trade status"}], "stream": False})
+        self.assertEqual(answer["choices"][0]["message"]["content"], "Hyperliquid:\nShort BTC.\n1 of 1 steps done")
+        shim.TRADES.current = None
 
     def test_a_panel_cannot_hide_a_chat(self):
         for body in ({"messages": [{"role": "user", "content": "Analyze NVDA"}], "panel": {}},

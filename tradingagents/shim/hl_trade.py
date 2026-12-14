@@ -1,38 +1,30 @@
-"""Trade on Hyperliquid after an analysis.
+"""Act on Hyperliquid for the agent's owner, as its mandates allow.
 
-At most one order per finished analysis, on the coin's perpetual, and only
-under a trading mandate the owner bound. The agent takes two things from its
-mandates (`trading_plan`, from Zacto's GET /api/v1/runtime/mandates): the
-order amount, the per-order limit of its `trade-limit` mandates, and the
-network, testnet when they list only Hyperliquid's testnet host. Everything
-else (the limits, the day's total, the venues) Zacto checks when it signs,
-and the agent shows its refusal. With no trading mandate, or mandates that
-cannot be read, nothing is traded.
-  * a Buy (or Overweight) rating on a crypto ticker (BTC-USD, ETH-USDT, ...)
-    closes a short if there is one, else buys the order amount;
-  * a Sell (or Underweight) rating closes a long if there is one, else does
-    nothing: the agent does not open shorts.
-A close is one reduce-only order of at most the order amount; a larger
-position is closed further by the next analyses. Leverage is never changed.
+What to do is planned by the agent's own model (ta_plan.py), after each
+analysis and on the owner's instructions in chat: a plan is a list of calls
+to the official SDK's Exchange (hyperliquid-python-sdk), any of its methods
+(`action_methods`: orders of every kind, batches, cancels, leverage, margin,
+transfers, account settings), `raw` for an exchange action as Hyperliquid's
+API takes it, and `wait` between steps (so a TWAP is timed orders with a
+price). Nothing here decides which actions are allowed: every step is signed
+only if every mandate the owner bound to the agent allows it, and a refused
+step stops the plan.
 
-Orders are the official SDK's (hyperliquid-python-sdk's Exchange:
-market_open and market_close, IOC limits 5% through the mid), so their value
-is stated: price times size. The SDK signs with a local key; this agent holds
-none. Its wallet is a server wallet Zacto keeps for it, and the SDK is given
-a RemoteSigner that asks Zacto to sign (POST /api/v1/runtime/wallet/sign,
-with the agent's gateway token). Hyperliquid has only a hash of the action
-signed, so the request carries the action itself; Zacto checks that it
-hashes to what is signed, asks every mandate bound to the agent, and signs
-only if all of them allow it. Then the SDK posts it to /exchange. Anything
-else the SDK would sign (withdrawals, transfers) is refused by the signer, and
-by Zacto. Funds move only by the owner's approval, one exact request at a
-time, from the agent's panel (below `RemoteSigner`'s helpers: `usd_send`,
-`ask_approval`).
+The SDK signs with a local key; this agent holds none. Its wallet is a
+server wallet Zacto keeps for it, and the SDK is given a RemoteSigner that
+asks Zacto to sign (POST /api/v1/runtime/wallet/sign, with the agent's
+gateway token). For an L1 action Hyperliquid has only a hash signed, so the
+request carries the action itself; Zacto checks that it hashes to what is
+signed. A user-signed action (a transfer, a setting) is typed data with its
+fields in it. Zacto asks every bound mandate and signs only if all of them
+allow it; then the SDK posts it to /exchange. What the mandates refuse can
+still be sent by the owner's approval, one exact request at a time, from the
+agent's panel (withdrawals: `usd_send`, `spot_send`, `ask_approval`).
 
 Runs in its own venv with the SDK (/opt/hl); the shim calls
-`python hl_trade.py <command> ...` and reads one JSON object from stdout.
-The helpers above `RemoteSigner` use the standard library only, so they are
-tested without the SDK.
+`python hl_trade.py <command> ...` and reads JSON lines from stdout. The
+helpers above `RemoteSigner` use the standard library only, so they are
+tested without the SDK, and the shim imports them.
 """
 from __future__ import annotations
 
@@ -86,24 +78,6 @@ def coin_of(ticker: str) -> str | None:
         if t.endswith(quote) and len(t) > len(quote):
             return t[: -len(quote)]
     return None
-
-
-def side_of(rating: str | None) -> str | None:
-    """The portfolio manager's rating -> "buy", "sell" or None (hold, unknown)."""
-    words = re.findall(r"[a-z]+", (rating or "").lower())
-    if not words:
-        return None
-    if words[0] in ("buy", "overweight"):
-        return "buy"
-    if words[0] in ("sell", "underweight"):
-        return "sell"
-    return None
-
-
-def order_size(usd: float, mid: float, sz_decimals: int) -> float:
-    """The coin size for `usd` at `mid`, rounded down to the coin's step."""
-    step = 10**sz_decimals
-    return math.floor(usd / mid * step) / step
 
 
 def payload(action: dict, nonce: int, vault: str | None = None, expires_after: int | None = None) -> str:
@@ -185,36 +159,42 @@ TRADING_TEMPLATE = "trade-limit"  # Zacto's mandate-service templates/trade-limi
 
 
 def trading_plan(answer) -> dict:
-    """{usd, testnet, by, error} from Zacto's GET /api/v1/runtime/mandates
-    answer (decoded):
+    """{mandates, usd, testnet, by, error} from Zacto's GET
+    /api/v1/runtime/mandates answer (decoded):
+      mandates the ones in force, as the planner is shown them (name,
+               summary, state); none: the agent acts on nothing;
       usd      the smallest per-order limit (max_order_cents) of the
-               trade-limit mandates and trade-limit parts of combined ones;
-               None with none: the agent does not trade;
-      testnet  some of them list venues, and every one that does lists only
-               Hyperliquid's testnet host;
+               trade-limit mandates and trade-limit parts of combined ones,
+               shown to the owner; None with none;
+      testnet  some mandates list venues, and every one that does lists
+               only Hyperliquid's testnet host;
       by       the mandates the amount comes from;
-      error    why the answer cannot be read; then too, no order.
-    The rest (limits, the day's total, conflicting venues) Zacto checks for
-    every order when it signs."""
+      error    why the answer cannot be read; then too, nothing is done.
+    What is allowed Zacto decides for every action when it signs."""
     mandates = answer.get("mandates") if isinstance(answer, dict) else None
     if not isinstance(mandates, list) or not all(isinstance(m, dict) for m in mandates):
-        return {"usd": None, "testnet": False, "by": [], "error": "Zacto's answer about the mandates cannot be read"}
+        return {"mandates": [], "usd": None, "testnet": False, "by": [],
+                "error": "Zacto's answer about the mandates cannot be read"}
+    active = [{"name": str(m.get("name") or ""), "summary": m.get("summary"), "state": m.get("state")}
+              for m in mandates if not m.get("revoked")]
     limits = [(str(m.get("name") or ""), p.get("params") if isinstance(p.get("params"), dict) else {})
-              for m in mandates for p in (m["parts"] if isinstance(m.get("parts"), list) else [m])
+              for m in mandates if not m.get("revoked") for p in (m["parts"] if isinstance(m.get("parts"), list) else [m])
               if isinstance(p, dict) and p.get("template") == TRADING_TEMPLATE]
     amounts = {}
     for name, params in limits:
         cents = params.get("max_order_cents")
         if isinstance(cents, (int, float)) and not isinstance(cents, bool) and cents > 0:
             amounts[name] = min(cents, amounts.get(name, cents))
-    venues = [params["venues"] for _, params in limits if params.get("venues")]
+    venues = [p["params"]["venues"] for m in mandates if not m.get("revoked")
+              for p in (m["parts"] if isinstance(m.get("parts"), list) else [m])
+              if isinstance(p, dict) and isinstance(p.get("params"), dict) and p["params"].get("venues")]
     testnet = bool(venues) and all(isinstance(v, list) and {str(h).strip().lower() for h in v} == {TESTNET_HOST}
                                    for v in venues)
     if not amounts:
-        return {"usd": None, "testnet": testnet, "by": [], "error": None}
+        return {"mandates": active, "usd": None, "testnet": testnet, "by": [], "error": None}
     low = min(amounts.values())
-    return {"usd": low / 100, "testnet": testnet, "by": sorted(n for n, c in amounts.items() if c == low),
-            "error": None}
+    return {"mandates": active, "usd": low / 100, "testnet": testnet,
+            "by": sorted(n for n, c in amounts.items() if c == low), "error": None}
 
 
 def mandate_plan() -> dict:
@@ -223,7 +203,7 @@ def mandate_plan() -> dict:
     try:
         answer = zacto("GET", "/api/v1/runtime/mandates")
     except Refused as e:
-        return {"usd": None, "testnet": False, "by": [], "error": str(e)}
+        return {"mandates": [], "usd": None, "testnet": False, "by": [], "error": str(e)}
     return trading_plan(answer)
 
 
@@ -426,13 +406,172 @@ def approval(approval_id: str) -> dict:
         raise
 
 
-def plan(side: str, held: float) -> str | None:
-    """What a rating does with the position held (its signed size):
-    "open_long", "close_short", "close_long", or None. A Sell never opens a
-    short."""
-    if side == "buy":
-        return "close_short" if held < 0 else "open_long"
-    return "close_long" if held > 0 else None
+def account_context(account: str, testnet: bool = False, coins: list[str] | None = None) -> dict:
+    """What the planner is shown of the account and the market (stdlib): the
+    account's perps (value, withdrawable, positions with leverage), its spot
+    balances, its open orders, and for each coin it holds, has orders in or
+    is asked about, the mid price, size step and maximum leverage."""
+    perps = hyperliquid("/info", {"type": "clearinghouseState", "user": account}, testnet=testnet)
+    spot = hyperliquid("/info", {"type": "spotClearinghouseState", "user": account}, testnet=testnet)
+    orders = hyperliquid("/info", {"type": "frontendOpenOrders", "user": account}, testnet=testnet)
+    meta = hyperliquid("/info", {"type": "meta"}, testnet=testnet)
+    mids = hyperliquid("/info", {"type": "allMids"}, testnet=testnet)
+    if not all(isinstance(x, dict) for x in (perps, spot, meta, mids)) or not isinstance(orders, list):
+        raise Refused("Hyperliquid answered without the account's state")
+    positions = []
+    for p in perps.get("assetPositions") or []:
+        pos = (p or {}).get("position") or {}
+        if pos.get("coin") and _nonzero(pos.get("szi")):
+            positions.append({k: pos.get(k) for k in ("coin", "szi", "entryPx", "positionValue", "unrealizedPnl",
+                                                       "liquidationPx", "marginUsed", "leverage")})
+    open_orders = [{k: o.get(k) for k in ("coin", "side", "sz", "limitPx", "oid", "orderType", "triggerPx",
+                                          "isTrigger", "reduceOnly", "tif")}
+                   for o in orders[:50] if isinstance(o, dict)]
+    wanted = {c.upper() for c in coins or []} | {p["coin"].upper() for p in positions} \
+        | {str(o["coin"]).upper() for o in open_orders if o.get("coin")}
+    markets = {}
+    for asset in meta.get("universe") or []:
+        name = str((asset or {}).get("name") or "")
+        if name.upper() in wanted and not asset.get("isDelisted"):
+            markets[name] = {"mid": mids.get(name), "szDecimals": asset.get("szDecimals"),
+                             "maxLeverage": asset.get("maxLeverage"), "onlyIsolated": bool(asset.get("onlyIsolated"))}
+    return {
+        "network": "testnet" if testnet else "mainnet",
+        "account": account,
+        "perps": {"accountValue": (perps.get("marginSummary") or {}).get("accountValue"),
+                  "withdrawable": perps.get("withdrawable"), "positions": positions},
+        "spot": [{k: b.get(k) for k in ("coin", "total", "hold")} for b in spot.get("balances") or [] if isinstance(b, dict)],
+        "open_orders": open_orders,
+        "markets": markets,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Running a plan: the SDK's Exchange methods, every signature by Zacto
+# ---------------------------------------------------------------------------
+
+# Exchange methods that are not an action a plan sends: set_expires_after
+# only sets a field, and approve_agent makes a new key here, in the agent,
+# which it could not keep (a plan approves a key by `raw`, naming it).
+NOT_ACTIONS = {"set_expires_after", "approve_agent"}
+MAX_STEPS = 20
+MAX_WAIT_SECONDS = 6 * 3600  # all of one plan's waits together
+
+# Hyperliquid's user-signed actions, by type: the EIP-712 primary type, the
+# SDK's field list (a name in hyperliquid.utils.signing, or the fields), and
+# the field that is the action's nonce.
+USER_SIGNED = {
+    "usdSend": ("UsdSend", "USD_SEND_SIGN_TYPES", "time"),
+    "spotSend": ("SpotSend", "SPOT_TRANSFER_SIGN_TYPES", "time"),
+    "withdraw3": ("Withdraw", "WITHDRAW_SIGN_TYPES", "time"),
+    "usdClassTransfer": ("UsdClassTransfer", "USD_CLASS_TRANSFER_SIGN_TYPES", "nonce"),
+    "sendAsset": ("SendAsset", "SEND_ASSET_SIGN_TYPES", "nonce"),
+    "userDexAbstraction": ("UserDexAbstraction", "USER_DEX_ABSTRACTION_SIGN_TYPES", "nonce"),
+    "userSetAbstraction": ("UserSetAbstraction", "USER_SET_ABSTRACTION_SIGN_TYPES", "nonce"),
+    "tokenDelegate": ("TokenDelegate", "TOKEN_DELEGATE_TYPES", "nonce"),
+    "convertToMultiSigUser": ("ConvertToMultiSigUser", "CONVERT_TO_MULTI_SIG_USER_SIGN_TYPES", "nonce"),
+    "approveAgent": ("ApproveAgent", [
+        {"name": "hyperliquidChain", "type": "string"}, {"name": "agentAddress", "type": "address"},
+        {"name": "agentName", "type": "string"}, {"name": "nonce", "type": "uint64"}], "nonce"),
+    "approveBuilderFee": ("ApproveBuilderFee", [
+        {"name": "hyperliquidChain", "type": "string"}, {"name": "maxFeeRate", "type": "string"},
+        {"name": "builder", "type": "address"}, {"name": "nonce", "type": "uint64"}], "nonce"),
+}
+
+
+def check_step(step, methods: dict) -> tuple[str, dict]:
+    """(method, args) of one plan step, or Refused: a method the SDK's
+    Exchange sends (`methods`), `raw` ({"action": ...}) or `wait`
+    ({"seconds": ...}), with its arguments as an object."""
+    if not isinstance(step, dict) or not isinstance(step.get("method"), str):
+        raise Refused("a step without a method")
+    name, args = step["method"], step.get("args", {})
+    if not isinstance(args, dict):
+        raise Refused(f"{name}: its arguments are not an object")
+    if name == "raw":
+        if not isinstance(args.get("action"), dict) or not isinstance(args["action"].get("type"), str):
+            raise Refused("raw: an action with a type is needed")
+    elif name == "wait":
+        seconds = args.get("seconds")
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0 < seconds <= MAX_WAIT_SECONDS:
+            raise Refused(f"wait: seconds from 1 to {MAX_WAIT_SECONDS}")
+    elif name not in methods:
+        raise Refused(f"{name} is not something Hyperliquid's SDK sends")
+    return name, args
+
+
+def check_plan(steps, methods: dict) -> list[tuple[str, dict]]:
+    """Every step checked before any is sent; the waits at most MAX_WAIT_SECONDS together."""
+    if not isinstance(steps, list) or len(steps) > MAX_STEPS:
+        raise Refused(f"a plan is a list of at most {MAX_STEPS} steps")
+    checked = [check_step(s, methods) for s in steps]
+    if sum(a["seconds"] for n, a in checked if n == "wait") > MAX_WAIT_SECONDS:
+        raise Refused(f"a plan waits at most {MAX_WAIT_SECONDS} seconds in all")
+    return checked
+
+
+def price(px: float, sz_decimals: int, spot: bool) -> float:
+    """A price Hyperliquid takes: 5 significant figures, and at most 6 (perps)
+    or 8 (spot) decimals less the size decimals (as the SDK's market orders
+    round theirs)."""
+    return round(float(f"{px:.5g}"), (8 if spot else 6) - sz_decimals)
+
+
+def size(sz: float, sz_decimals: int) -> float:
+    """A size Hyperliquid takes: rounded down to the coin's step."""
+    step = 10**sz_decimals
+    return math.floor(sz * step + 1e-9) / step
+
+
+def tidy(args, steps_of) -> object:
+    """`args` with every size and price of an order rounded as Hyperliquid
+    takes them. `steps_of(coin)` is (sz_decimals, spot) or None for a coin
+    it does not know, whose numbers are left as they are."""
+    if isinstance(args, list):
+        return [tidy(a, steps_of) for a in args]
+    if not isinstance(args, dict):
+        return args
+    out = {k: tidy(v, steps_of) for k, v in args.items()}
+    coin = out.get("coin") if isinstance(out.get("coin"), str) else out.get("name")
+    known = steps_of(coin) if isinstance(coin, str) else None
+    if known:
+        decimals, spot = known
+        for key in ("sz",):
+            if isinstance(out.get(key), (int, float)) and not isinstance(out[key], bool):
+                out[key] = size(out[key], decimals)
+        for key in ("limit_px", "px"):
+            if isinstance(out.get(key), (int, float)) and not isinstance(out[key], bool):
+                out[key] = price(out[key], decimals, spot)
+        trigger = (out.get("order_type") or {}).get("trigger") if isinstance(out.get("order_type"), dict) else None
+        if isinstance(trigger, dict) and isinstance(trigger.get("triggerPx"), (int, float)):
+            trigger["triggerPx"] = price(trigger["triggerPx"], decimals, spot)
+    return out
+
+
+def outcome(sent) -> tuple[bool, str]:
+    """(ok, what happened) from one SDK answer: each order's fill, resting
+    order or error, else Hyperliquid's answer."""
+    sent = sent if isinstance(sent, dict) else {"response": sent}
+    response = sent.get("response")
+    data = response.get("data") if isinstance(response, dict) else None
+    statuses = data.get("statuses") if isinstance(data, dict) else None
+    if sent.get("status") != "ok":
+        return False, str(response)[:300]
+    if not isinstance(statuses, list) or not statuses:
+        return True, "done"
+    said, ok = [], True
+    for status in statuses:
+        if isinstance(status, dict) and "error" in status:
+            ok = False
+            said.append(f"error: {status['error']}")
+        elif isinstance(status, dict) and "filled" in status:
+            fill = status["filled"] or {}
+            said.append(f"filled {fill.get('totalSz')} at {fill.get('avgPx')}")
+        elif isinstance(status, dict) and "resting" in status:
+            said.append(f"resting, order {(status['resting'] or {}).get('oid')}")
+        else:
+            said.append(str(status))
+    return ok, "; ".join(said)[:300]
 
 
 def allowed_by(answer: dict) -> str:
@@ -440,128 +579,178 @@ def allowed_by(answer: dict) -> str:
     return "allowed by " + ", ".join(names) if names else "allowed"
 
 
+def jsonable(value):
+    """Typed data as JSON: bytes as 0x-hex."""
+    if isinstance(value, (bytes, bytearray)):
+        return "0x" + bytes(value).hex()
+    if isinstance(value, dict):
+        return {k: jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [jsonable(v) for v in value]
+    return value
+
+
 class RemoteSigner:
     """The wallet the SDK's Exchange is given. The key is held in Privy, never
-    here: the SDK reads only `.address`, and it signs every L1 action through
-    `hyperliquid.exchange.sign_l1_action`, which `place` points at
-    `sign_l1_action` below. Anything signed another way (withdrawals,
-    transfers) comes to `sign_message`, and is refused."""
+    here: the SDK reads only `.address`. Every L1 action comes to
+    `sign_l1_action` (in place of hyperliquid.exchange.sign_l1_action) and
+    every user-signed one to `sign_inner` (in place of
+    hyperliquid.utils.signing.sign_inner); each is sent to Zacto, which signs
+    only what every mandate bound to the agent allows. Anything else the SDK
+    would sign comes to `sign_message`, and is refused."""
 
     def __init__(self, address: str):
         self.address = address
         self.why = ""
 
     def sign_message(self, *_args, **_kwargs):
-        raise Refused("only orders are signed for this agent")
+        raise Refused("this agent signs only through Zacto")
 
-    def sign_l1_action(self, wallet, action, active_pool, nonce, expires_after, is_mainnet):
-        from hyperliquid.utils.signing import action_hash, construct_phantom_agent, l1_payload
-
-        orders = action.get("orders") or []
-        if wallet is not self or action.get("type") != "order" or len(orders) != 1:
-            raise Refused("only one order at a time is signed for this agent")
-        typed = l1_payload(construct_phantom_agent(action_hash(action, active_pool, nonce, expires_after), is_mainnet))
-        typed["message"]["connectionId"] = "0x" + typed["message"]["connectionId"].hex()
-        answer = zacto("POST", "/api/v1/runtime/wallet/sign", {
-            "typed_data": typed,
-            "payload": payload(action, nonce, active_pool, expires_after),
-        })
+    def _sign(self, body: dict) -> dict:
+        answer = zacto("POST", "/api/v1/runtime/wallet/sign", body)
         sig = answer.get("signature")
         if not sig:
             raise Refused("Zacto returned no signature")
         self.why = allowed_by(answer)
         return split_signature(sig)
 
+    def sign_l1_action(self, wallet, action, active_pool, nonce, expires_after, is_mainnet):
+        from hyperliquid.utils.signing import action_hash, construct_phantom_agent, l1_payload
 
-def filled(sent) -> tuple[float, float] | str:
-    """(size, average price) filled by one SDK answer, or why it was not."""
-    sent = sent if isinstance(sent, dict) else {"response": sent}
-    response = sent.get("response")  # the SDK's error answers carry text here
-    data = response.get("data") if isinstance(response, dict) else None
-    statuses = (data.get("statuses") if isinstance(data, dict) else None) or []
-    first = statuses[0] if statuses and isinstance(statuses[0], dict) else {}
-    if sent.get("status") != "ok" or not first or "error" in first:
-        return str(first.get("error") if first else response)
-    fill = first.get("filled") or {}
-    try:
-        return float(fill.get("totalSz") or 0), float(fill.get("avgPx") or 0)
-    except (TypeError, ValueError):
-        return 0.0, 0.0
+        if wallet is not self:
+            raise Refused("another wallet's action")
+        typed = l1_payload(construct_phantom_agent(action_hash(action, active_pool, nonce, expires_after), is_mainnet))
+        return self._sign({"typed_data": jsonable(typed), "payload": payload(action, nonce, active_pool, expires_after)})
+
+    def sign_inner(self, wallet, data):
+        if wallet is not self:
+            raise Refused("another wallet's action")
+        return self._sign({"typed_data": jsonable(data)})
 
 
-def place(ticker: str, rating: str, usd: float, testnet: bool = False) -> dict:
+def action_methods(exchange_class, api_class) -> dict:
+    """The SDK Exchange's methods a plan may call: name -> signature."""
+    import inspect
+
+    return {
+        name: str(inspect.signature(fn)).replace("(self, ", "(").replace("(self)", "()")
+        for name, fn in inspect.getmembers(exchange_class, inspect.isfunction)
+        if not name.startswith("_") and not hasattr(api_class, name) and name not in NOT_ACTIONS
+    }
+
+
+def send_raw(exchange, action: dict, is_mainnet: bool):
+    """An exchange action as Hyperliquid's API takes it, signed by Zacto and
+    posted: user-signed by its type (USER_SIGNED), else as an L1 action."""
     import hyperliquid.exchange as sdk_exchange
-    from hyperliquid.exchange import Exchange
-    from hyperliquid.info import Info
+    import hyperliquid.utils.signing as sdk_signing
 
-    coin, side = coin_of(ticker), side_of(rating)
-    if coin is None:
-        return {"ok": False, "message": f"{ticker} does not trade on Hyperliquid (crypto quoted in USD only)"}
-    if side is None:
-        return {"ok": True, "message": f"no order: the rating is {rating or 'unknown'}"}
-    url = base_url(testnet)
-    info = Info(url, skip_ws=True)
-    meta = info.meta()
-    asset = next((a for a in meta["universe"] if a["name"] == coin and not a.get("isDelisted")), None)
-    if asset is None:
-        return {"ok": False, "message": f"{coin} has no perpetual on Hyperliquid"}
-    positions = info.user_state(trading_account()).get("assetPositions", [])
-    held = next((float(p["position"]["szi"]) for p in positions if p["position"]["coin"] == coin), 0.0)
-    what = plan(side, held)
-    if what is None:
-        return {"ok": True, "message": f"no order: Sell, but there is no {coin} long to close "
-                                       "(this agent does not open shorts)"}
-    mid = float(info.all_mids()[coin])
-    size = order_size(usd, mid, asset["szDecimals"])
-    if size <= 0:
-        return {"ok": False, "message": f"${usd:g} is less than one {coin} size step at {mid:g}"}
+    action, nonce = dict(action), sdk_signing.get_timestamp_ms()
+    if action["type"] in USER_SIGNED:
+        primary, fields, nonce_key = USER_SIGNED[action["type"]]
+        fields = getattr(sdk_signing, fields) if isinstance(fields, str) else fields
+        action.setdefault(nonce_key, nonce)
+        nonce = action[nonce_key]
+        signature = sdk_signing.sign_user_signed_action(
+            exchange.wallet, action, fields, f"HyperliquidTransaction:{primary}", is_mainnet)
+    else:
+        signature = sdk_exchange.sign_l1_action(
+            exchange.wallet, action, exchange.vault_address, nonce, exchange.expires_after, is_mainnet)
+    return exchange._post_action(action, signature, nonce)
+
+
+def run_plan(steps, testnet: bool = False, say=print) -> dict:
+    """Runs a plan's steps in order, each signed by Zacto, stopping at the
+    first that is refused or fails; `say` is given one JSON object per step
+    as it ends. {"ok", "message"}."""
+    import time
+
+    import hyperliquid.exchange as sdk_exchange
+    import hyperliquid.utils.signing as sdk_signing
+    from hyperliquid.api import API
+    from hyperliquid.exchange import Exchange
+    from hyperliquid.utils.types import Cloid
+
     try:
+        checked = check_plan(steps, action_methods(Exchange, API))
         signer = RemoteSigner(wallet_address())
     except Refused as e:
         return {"ok": False, "message": str(e)}
-    exchange = Exchange(signer, url, meta=meta, account_address=ACCOUNT or None)
-    signing, sdk_exchange.sign_l1_action = sdk_exchange.sign_l1_action, signer.sign_l1_action
+    if not checked:
+        return {"ok": True, "message": "nothing to do"}
+    exchange = Exchange(signer, base_url(testnet), account_address=ACCOUNT or None)
+    info = exchange.info
+
+    def steps_of(coin):
+        try:
+            asset = info.name_to_asset(coin)
+        except (KeyError, TypeError):
+            return None
+        return info.asset_to_sz_decimals.get(asset, 0), 10000 <= asset < 100000
+
+    def cloids(value):
+        if isinstance(value, dict):
+            return {k: Cloid.from_str(v) if k == "cloid" and isinstance(v, str) else cloids(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [cloids(v) for v in value]
+        return value
+
+    saved = (sdk_exchange.sign_l1_action, sdk_signing.sign_inner)
+    sdk_exchange.sign_l1_action, sdk_signing.sign_inner = signer.sign_l1_action, signer.sign_inner
+    done = 0
     try:
-        if what == "open_long":
-            sent = exchange.market_open(coin, True, size, None, SLIPPAGE)
-        else:  # one reduce-only order of at most the order amount
-            sent = exchange.market_close(coin, round(min(abs(held), size), asset["szDecimals"]), None, SLIPPAGE)
-    except Refused as e:
-        return {"ok": False, "message": str(e)}
+        for name, args in checked:
+            if name == "wait":
+                time.sleep(args["seconds"])
+                ok, text = True, f"waited {args['seconds']:g} s"
+            else:
+                signer.why = ""
+                try:
+                    if name == "raw":
+                        sent = send_raw(exchange, args["action"], not testnet)
+                    else:
+                        sent = getattr(exchange, name)(**cloids(tidy(args, steps_of)))
+                    ok, text = outcome(sent)
+                except Refused as e:
+                    ok, text = False, f"not signed: {e}"
+                except Exception as e:  # the SDK's own errors: a bad argument, an unknown coin
+                    ok, text = False, f"{type(e).__name__}: {e}"[:300]
+                if ok and signer.why:
+                    text += f" ({signer.why})"
+            say(json.dumps({"step": name, "ok": ok, "message": text}))
+            if not ok:
+                break
+            done += 1
     finally:
-        sdk_exchange.sign_l1_action = signing
-    result = filled(sent)
-    if isinstance(result, str):
-        return {"ok": False, "message": f"Hyperliquid did not fill the order: {result}"}
-    done, price = result
-    if done <= 0:
-        return {"ok": False, "message": "Hyperliquid filled nothing"}
-    verb = {"open_long": "bought", "close_long": "closed the long:", "close_short": "closed the short:"}[what]
-    where = " on testnet" if testnet else ""
-    message = f"{verb} {done:g} {coin} at {price:g}{where} ({signer.why})"
-    if what != "open_long" and done < abs(held):
-        message += f"; {abs(held) - done:g} {coin} is still open, for the next analyses"
-    return {"ok": True, "message": message}
+        sdk_exchange.sign_l1_action, sdk_signing.sign_inner = saved
+    if done == len(checked):
+        return {"ok": True, "message": f"{done} of {len(checked)} steps done"}
+    return {"ok": False, "message": f"{done} of {len(checked)} steps done; the rest were not sent"}
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("wallet")
-    order = sub.add_parser("order")
-    order.add_argument("--ticker", required=True)
-    order.add_argument("--rating", required=True)
-    order.add_argument("--usd", type=float, required=True)
-    order.add_argument("--testnet", action="store_true", help="trade on Hyperliquid's testnet")
+    sub.add_parser("methods", help="the SDK Exchange's methods a plan may call")
+    run = sub.add_parser("run", help="run the plan on stdin: {\"steps\": [...]}")
+    run.add_argument("--testnet", action="store_true", help="on Hyperliquid's testnet")
     args = parser.parse_args(argv)
     try:
         if args.command == "wallet":
             result = {"ok": True, "address": wallet_address(), "account": trading_account()}
+        elif args.command == "methods":
+            from hyperliquid.api import API
+            from hyperliquid.exchange import Exchange
+
+            result = {"ok": True, "methods": action_methods(Exchange, API)}
         else:
-            result = place(args.ticker, args.rating, args.usd, args.testnet)
+            plan = json.loads(sys.stdin.read() or "{}")
+            result = run_plan(plan.get("steps") if isinstance(plan, dict) else None, args.testnet,
+                              say=lambda line: print(line, flush=True))
     except Exception as e:  # one JSON line, whatever happens
         result = {"ok": False, "message": f"{type(e).__name__}: {e}"[:500]}
-    print(json.dumps(result))
+    print(json.dumps(result), flush=True)
     return 0
 
 

@@ -9,7 +9,7 @@ Adapts Zacto's runtime gateway contract to the TradingAgents CLI:
   * GET  /v1/ta/status           -> machine-readable run status (same auth)
   * a chat request with a `panel` object and no messages is the owner's
     panel in the Zacto console (Zacto's design/agent-panel.md): the wallet
-    on Hyperliquid, what its mandates make the agent trade, and withdrawing
+    on Hyperliquid, what the agent does there under its mandates, and withdrawing
     by the owner's approval. It is answered with panel JSON, also while an
     analysis runs.
 
@@ -26,8 +26,9 @@ Design rules:
 3. **Stdlib only.**  The image already carries TradingAgents' heavy
    dependency tree; the shim adds nothing to it.  Trading runs in
    hl_trade.py, in its own venv with the Hyperliquid SDK, signed by the
-   agent's Zacto wallet; the mandates bound to the agent set the order
-   amount, the network and the limits.
+   agent's Zacto wallet, and is planned by ta_plan.py, in TradingAgents'
+   venv with the analysis's model; the mandates bound to the agent decide
+   every step.
 
 Configuration arrives as TA_* env vars exported by the provisioner's
 bootstrap script (see runtime-provisioner/scripts.go, buildTradingAgentsBootstrap).
@@ -69,13 +70,19 @@ REPORT_TAIL_CHARS = int(os.environ.get("TA_SHIM_REPORT_TAIL_CHARS", "3000"))
 LOG_TAIL_LINES = 200
 MODEL_LABEL = "tradingagents-shim"
 
-# Trading on Hyperliquid after an analysis (hl_trade.py), as the agent's
-# mandates set it (hl_trade.trading_plan).
+# Acting on Hyperliquid (hl_trade.py, planned by ta_plan.py), under the
+# agent's mandates (hl_trade.trading_plan).
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import hl_trade  # noqa: E402  (stdlib at import; the SDK runs in HL_PYTHON)
 
 HL_PYTHON = os.environ.get("TA_HL_PYTHON", "/opt/hl/bin/python")
+# TradingAgents' own Python, which plans with the analysis's model (ta_plan.py).
+TA_PYTHON = os.environ.get("TA_PYTHON", "/opt/venv/bin/python")
+SHIM_DIR = os.path.dirname(os.path.abspath(__file__))
 TRADE_TIMEOUT_SECONDS = 120
+PLAN_TIMEOUT_SECONDS = 300
+TRADE_WAIT_SECONDS = 600  # a streamed reply waits this long for a plan's steps
+TRADE_REPLY_SECONDS = 90  # a reply that is not streamed: under the backend's 120 s
 
 # Chat channels (Telegram, Feishu, ...): channel-gateway, embedded in the image
 # at /opt/channels (github.com/AttestX/channel-gateway). The shim starts it
@@ -312,8 +319,9 @@ HELP_TEXT = (
     "You can ask me for progress at any time.\n"
     "After a run finishes, asking about the same ticker returns its saved result — "
     "to run it again, name an explicit date or say 're-run'.\n"
-    "With a trading mandate bound, a crypto analysis is followed by at most one order on "
-    "Hyperliquid, by its rating: 'wallet' shows this agent's wallet and what it will do."
+    "With mandates bound, the agent acts on Hyperliquid after an analysis, as its model plans and "
+    "the mandates allow; or tell it what to do: 'trade short 0.01 BTC at 3x with a stop at 100000' "
+    "('trade status' shows how it went). 'wallet' shows this agent's wallet and its mandates."
 )
 
 
@@ -343,7 +351,7 @@ class Run:
         self.report_head: str | None = None
         self.report_tail: str | None = None
         self.workspace_path: str | None = None
-        self.trade: str | None = None
+        self.trade: "TradeJob | str | None" = None
 
     def elapsed(self) -> str:
         end = self.finished_at or time.time()
@@ -483,7 +491,8 @@ def _pump(run: Run, proc: subprocess.Popen) -> None:
         _collect_report(run)
         _mirror_reports_to_workspace(run)
         _extract_decision(run)
-        run.trade = _trade(run)
+        job, started = TRADES.start(f"analysis {run.ticker} {run.date}", run=run)
+        run.trade = job if started else "not traded: another plan is still running (send 'trade status')"
         run.status = "done"
         _log(f"run {run.ticker} {run.date} finished ok (report={run.report_path})")
     else:
@@ -621,37 +630,180 @@ def _extract_decision(run: Run) -> None:
 
 
 def _trade_note(run: Run) -> str:
-    """The line a run's start adds for a ticker it may trade: "sell my ETH"
-    starts an analysis, and the analysis decides."""
-    return "\nThe trade, if any, follows the analysis's rating." if hl_trade.coin_of(run.ticker) else ""
+    """The line a run's start adds: the agent may act on the analysis."""
+    return "\nWhat it does on Hyperliquid, if anything, follows the analysis, within your mandates."
 
 
-def _trade(run: Run) -> str | None:
-    """At most one Hyperliquid order for a finished analysis (hl_trade.py), as
-    the agent's trading mandate sets it; none without one. None when the
-    ticker is not crypto quoted in dollars."""
-    if hl_trade.coin_of(run.ticker) is None:
-        return None
-    if hl_trade.side_of(run.decision) is None:
-        return f"no order: the rating is {run.decision or 'unknown'}"
-    plan = hl_trade.mandate_plan()
-    if plan["error"] or plan["usd"] is None:
-        message = tr("en", "plan_error", reason=plan["error"]) if plan["error"] else tr("en", "no_mandate")
-        _log(f"trade {run.ticker} {run.decision}: {message}")
-        return f"not traded: {message}"
-    cmd = [
-        HL_PYTHON, os.path.join(os.path.dirname(os.path.abspath(__file__)), "hl_trade.py"),
-        "order", "--ticker", run.ticker, "--rating", run.decision or "", "--usd", f"{plan['usd']:g}",
-    ] + (["--testnet"] if plan["testnet"] else [])
+# ---------------------------------------------------------------------------
+# Acting on Hyperliquid: the agent's model plans (ta_plan.py), every step is
+# signed only if the mandates allow it (hl_trade.py run)
+# ---------------------------------------------------------------------------
+
+class TradeJob:
+    """One plan: made after an analysis or for the owner's instruction, then
+    run step by step in the background. Its lines are what each step did."""
+
+    def __init__(self, why: str) -> None:
+        self.why = why
+        self.started_at = time.time()
+        self.status = "planning"  # planning | running | done
+        self.note = ""
+        self.lines: list[str] = []
+        self.result = ""
+
+    def text(self) -> str:
+        parts = [self.note] if self.note else []
+        parts += self.lines
+        if self.status == "planning":
+            parts.append("planning…")
+        elif self.status == "running":
+            parts.append("running…")
+        elif self.result:
+            parts.append(self.result)
+        return "\n".join(p for p in parts if p)
+
+
+class TradeSlot:
+    """One plan at a time: a second waits for nothing, it is refused."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.current: TradeJob | None = None
+
+    def start(self, why: str, **ask) -> tuple[TradeJob, bool]:
+        with self._lock:
+            if self.current is not None and self.current.status != "done":
+                return self.current, False
+            job = self.current = TradeJob(why)
+        threading.Thread(target=_plan_and_run, args=(job,), kwargs=ask, daemon=True).start()
+        return job, True
+
+
+TRADES = TradeSlot()
+_METHODS: dict = {}
+
+
+def _json_lines(cmd: list[str], stdin: dict, timeout: float, each=None) -> dict:
+    """Runs `cmd` with `stdin` as JSON; `each` is given every JSON line but
+    the last, which is returned. Never raises."""
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=TRADE_TIMEOUT_SECONDS)
-        lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
-        result = json.loads(lines[-1]) if lines else {}
-    except (OSError, subprocess.TimeoutExpired, ValueError) as e:
-        result = {"ok": False, "message": f"the trade did not run ({type(e).__name__})"}
-    message = str(result.get("message") or "the trade returned nothing")
-    _log(f"trade {run.ticker} {run.decision}: {message}")
-    return message if result.get("ok") else f"not traded: {message}"
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, env=build_cli_env())
+    except OSError as e:
+        return {"ok": False, "message": f"it did not start ({type(e).__name__})"}
+    timer = threading.Timer(timeout, proc.kill)
+    timer.start()
+    errors: deque = deque(maxlen=20)  # stderr drained, so a chatty child never blocks on it
+    drain = threading.Thread(target=lambda: errors.extend(proc.stderr), daemon=True)
+    drain.start()
+    last: dict = {}
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write(json.dumps(stdin))
+        proc.stdin.close()
+        for line in proc.stdout:
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if last and each is not None:
+                each(last)
+            last = obj if isinstance(obj, dict) else {}
+        proc.wait()
+        drain.join(5)
+    finally:
+        timer.cancel()
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
+    if not last.get("ok") and errors:
+        _log(f"{os.path.basename(cmd[1]) if len(cmd) > 1 else cmd[0]}: " + "".join(errors)[-1500:].strip())
+    return last or {"ok": False, "message": "it returned nothing"}
+
+
+def _methods() -> dict:
+    """The SDK methods a plan may call (hl_trade.py methods), asked once."""
+    if not _METHODS:
+        answer = _json_lines([HL_PYTHON, os.path.join(SHIM_DIR, "hl_trade.py"), "methods"], {}, TRADE_TIMEOUT_SECONDS)
+        if answer.get("ok") and isinstance(answer.get("methods"), dict):
+            _METHODS.update(answer["methods"])
+    return dict(_METHODS)
+
+
+def _coins_in(text: str) -> list[str]:
+    return sorted(set(re.findall(r"\b[A-Z][A-Z0-9]{1,9}\b", text or "")))
+
+
+def _plan_and_run(job: TradeJob, instruction: str | None = None, run: "Run | None" = None) -> None:
+    def finish(result: str) -> None:
+        job.result, job.status = result, "done"
+        _log(f"trade ({job.why}): {job.text()}")
+
+    plan = hl_trade.mandate_plan()
+    if plan["error"]:
+        return finish("not traded: " + tr("en", "plan_error", reason=plan["error"]))
+    if not plan["mandates"]:
+        return finish("not traded: " + tr("en", "no_mandate"))
+    testnet = plan["testnet"]
+    try:
+        account = hl_trade.trading_account()
+        coins = _coins_in(instruction or "") + ([hl_trade.coin_of(run.ticker) or run.ticker.split("-")[0].upper()]
+                                                if run else [])
+        context = hl_trade.account_context(account, testnet=testnet, coins=coins)
+    except hl_trade.Refused as e:
+        return finish(f"not traded: {e}")
+    methods = _methods()
+    if not methods:
+        return finish("not traded: the Hyperliquid SDK did not list its methods")
+    ask = {"context": context, "mandates": plan["mandates"], "methods": methods}
+    if instruction:
+        ask["instruction"] = instruction
+    else:
+        report = ""
+        if run is not None and run.report_path:
+            try:
+                with open(run.report_path, encoding="utf-8", errors="replace") as f:
+                    report = f.read()
+            except OSError:
+                report = run.report_tail or ""
+        ask["analysis"] = {"ticker": run.ticker, "date": run.date, "rating": run.decision, "report": report}
+    planned = _json_lines([TA_PYTHON, os.path.join(SHIM_DIR, "ta_plan.py")], ask, PLAN_TIMEOUT_SECONDS)
+    if not planned.get("ok"):
+        return finish(f"not traded: no plan ({planned.get('message') or 'the planner failed'})")
+    job.note = str(planned.get("note") or "")
+    steps = planned.get("steps") or []
+    if not steps:
+        return finish("no action")
+    job.status = "running"
+    waits = sum(s.get("args", {}).get("seconds", 0) for s in steps
+                if isinstance(s, dict) and s.get("method") == "wait" and isinstance(s.get("args"), dict)
+                and isinstance(s["args"].get("seconds"), (int, float)))
+    cmd = [HL_PYTHON, os.path.join(SHIM_DIR, "hl_trade.py"), "run"] + (["--testnet"] if testnet else [])
+
+    def step(line: dict) -> None:
+        job.lines.append(f"{'✓' if line.get('ok') else '✗'} {line.get('step')}: {line.get('message')}")
+
+    result = _json_lines(cmd, {"steps": steps}, TRADE_TIMEOUT_SECONDS * (1 + len(steps)) + min(waits, 6 * 3600), step)
+    where = " on testnet" if testnet else ""
+    finish(f"{result.get('message') or 'the plan returned nothing'}{where}")
+
+
+def trade_text(trade) -> str:
+    return trade.text() if isinstance(trade, TradeJob) else str(trade)
+
+
+TRADE_RE = re.compile(r"^\s*/?(?:trade|交易|operar)(?![\w-])\s*[:：]?\s*(.*)$", re.I | re.S)
+TRADE_STATUS = {"", "status", "状态", "estado", "?", "？"}
+
+
+def trade_command(text: str) -> tuple[str, str] | None:
+    """'trade <instruction>' -> ("plan", instruction); 'trade status' (or
+    'trade' alone) -> ("status", ""); None for anything else."""
+    m = TRADE_RE.match(text or "")
+    if not m:
+        return None
+    rest = m.group(1).strip()
+    return ("status", "") if rest.lower().rstrip(".!。！") in TRADE_STATUS else ("plan", rest)
 
 
 # ---------------------------------------------------------------------------
@@ -746,9 +898,9 @@ PANEL_TEXT = {
     ),
     "spot": ("现货账户", "Spot", "Spot"),
     "spot_note": (
-        "Agent 只用合约账户交易，现货账户里的 USDC 不会用到。",
-        "The agent trades from perps; spot USDC is not used.",
-        "El agente opera desde perpetuos; el USDC en spot no se usa.",
+        "Agent 可以按授权在现货和合约账户之间划转。",
+        "The agent can move funds between spot and perps, as its mandates allow.",
+        "El agente puede mover fondos entre spot y perpetuos, según lo permitan sus mandatos.",
     ),
     "positions": ("持仓", "Positions", "Posiciones"),
     "other_spot": ("其他现货", "Other spot", "Otros spot"),
@@ -764,36 +916,40 @@ PANEL_TEXT = {
     ),
     "trading": ("自动交易", "Trading", "Operaciones"),
     "plan_mainnet": (
-        "每次分析完以美元计价的加密货币后，最多下一笔不超过 {usd} 的订单：结论为买入时买入（若持有空单，则平空）；结论为卖出时平掉多单。不开空单。在 Hyperliquid 上交易。",
-        "After each analysis of a crypto ticker quoted in dollars, at most one order of up to {usd}: a Buy buys (or closes a short), a Sell closes the long. It does not open shorts. On Hyperliquid.",
-        "Tras cada análisis de una cripto cotizada en dólares, como máximo una orden de hasta {usd}: una Compra compra (o cierra un corto) y una Venta cierra el largo. No abre cortos. En Hyperliquid.",
+        "每次分析结束后，以及你在聊天里用「交易 …」下指令时，Agent 用自己的模型规划在 Hyperliquid 上的操作：任何订单（做多、做空、限价挂单、止盈止损）、杠杆、保证金、现货、现货和合约之间划转。每一步都只有在所有绑定的授权都允许时才会签名。",
+        "After each analysis, and when you instruct it in chat (\"trade …\"), the agent's model plans what to do on Hyperliquid: any order (long, short, resting, take-profit, stop-loss), leverage, margin, spot, moves between spot and perps. Each step is signed only if every bound mandate allows it.",
+        "Tras cada análisis, y cuando se lo indicas en el chat (\"operar …\"), el modelo del agente planifica qué hacer en Hyperliquid: cualquier orden (largo, corto, en espera, take-profit, stop-loss), apalancamiento, margen, spot, movimientos entre spot y perpetuos. Cada paso se firma solo si todos los mandatos vinculados lo permiten.",
     ),
     "plan_testnet": (
-        "每次分析完以美元计价的加密货币后，最多下一笔不超过 {usd} 的订单：结论为买入时买入（若持有空单，则平空）；结论为卖出时平掉多单。不开空单。在 Hyperliquid 测试网上交易。",
-        "After each analysis of a crypto ticker quoted in dollars, at most one order of up to {usd}: a Buy buys (or closes a short), a Sell closes the long. It does not open shorts. On Hyperliquid testnet.",
-        "Tras cada análisis de una cripto cotizada en dólares, como máximo una orden de hasta {usd}: una Compra compra (o cierra un corto) y una Venta cierra el largo. No abre cortos. En la testnet de Hyperliquid.",
+        "每次分析结束后，以及你在聊天里用「交易 …」下指令时，Agent 用自己的模型规划在 Hyperliquid 测试网上的操作：任何订单（做多、做空、限价挂单、止盈止损）、杠杆、保证金、现货、现货和合约之间划转。每一步都只有在所有绑定的授权都允许时才会签名。",
+        "After each analysis, and when you instruct it in chat (\"trade …\"), the agent's model plans what to do on Hyperliquid testnet: any order (long, short, resting, take-profit, stop-loss), leverage, margin, spot, moves between spot and perps. Each step is signed only if every bound mandate allows it.",
+        "Tras cada análisis, y cuando se lo indicas en el chat (\"operar …\"), el modelo del agente planifica qué hacer en la testnet de Hyperliquid: cualquier orden (largo, corto, en espera, take-profit, stop-loss), apalancamiento, margen, spot, movimientos entre spot y perpetuos. Cada paso se firma solo si todos los mandatos vinculados lo permiten.",
     ),
     "no_mandate": (
-        "没有绑定交易授权，Agent 不会交易。给它绑定一个交易授权（Trade listed symbols）后才会交易。",
-        "No trading mandate is bound, so the agent does not trade. Bind one (Trade listed symbols) to the agent to let it trade.",
-        "No hay ningún mandato de trading vinculado, así que el agente no opera. Vincula uno (Trade listed symbols) al agente para que opere.",
+        "没有绑定授权，Agent 不会在 Hyperliquid 上做任何操作。给它绑定授权（比如 Trade listed symbols）后才会操作。",
+        "No mandate is bound, so the agent does nothing on Hyperliquid. Bind one (Trade listed symbols, for one) to the agent to let it act.",
+        "No hay ningún mandato vinculado, así que el agente no hace nada en Hyperliquid. Vincula uno (Trade listed symbols, por ejemplo) al agente para que actúe.",
     ),
-    "order_amount": ("每笔金额", "Order amount", "Monto por orden"),
+    "order_amount": (
+        "单笔上限",
+        "Largest order",
+        "Orden máxima",
+    ),
     "order_by": ("{usd}（授权 {names}）", "{usd} (mandate {names})", "{usd} (mandato {names})"),
     "order_help": (
-        "每笔订单不超过这个金额，更大的仓位在之后的分析里继续平。不改杠杆。",
-        "No order is larger; a larger position is closed over the next analyses. Leverage is never changed.",
-        "Ninguna orden es mayor; una posición mayor se cierra en los análisis siguientes. Nunca cambia el apalancamiento.",
+        "交易授权允许的单笔最大金额。",
+        "The largest order its trading mandate allows.",
+        "La orden más grande que permite su mandato de trading.",
     ),
     "checks": (
-        "Zacto 会按绑定到这个 Agent 的所有授权逐笔核查订单（限额、每日总额、网络），不允许的一律拒绝。",
-        "Zacto checks each order against every mandate bound to the agent (limits, daily total, network) and refuses what they don't allow.",
-        "Zacto revisa cada orden contra todos los mandatos vinculados al agente (límites, total diario, red) y rechaza lo que no permiten.",
+        "Zacto 会按绑定到这个 Agent 的所有授权逐步核查（限额、每日总额、网络、标的），不允许的一律拒绝，这个计划的其余步骤也不再发送。",
+        "Zacto checks each step against every mandate bound to the agent (limits, daily total, network, symbols) and refuses what they don't allow; the rest of that plan is then not sent.",
+        "Zacto revisa cada paso contra todos los mandatos vinculados al agente (límites, total diario, red, símbolos) y rechaza lo que no permiten; el resto de ese plan ya no se envía.",
     ),
     "plan_error": (
-        "读不到这个 Agent 的授权，所以不会下单：{reason}",
-        "The agent's mandates cannot be read from Zacto, so it places no order: {reason}",
-        "No se pueden leer los mandatos del agente en Zacto, así que no coloca órdenes: {reason}",
+        "读不到这个 Agent 的授权，所以它什么都不做：{reason}",
+        "The agent's mandates cannot be read from Zacto, so it does nothing: {reason}",
+        "No se pueden leer los mandatos del agente en Zacto, así que no hace nada: {reason}",
     ),
     "withdraw": ("提取", "Withdraw", "Retirar"),
     "amount": ("金额（USDC）", "Amount (USDC)", "Monto (USDC)"),
@@ -862,21 +1018,21 @@ def tr(locale: str, key: str, **values) -> str:
 
 
 def plan_items(plan: dict, locale: str) -> list[dict]:
-    """What the agent does after its next analysis, from its mandates, as
-    panel items: the panel's Trading section and the chat's wallet reply."""
+    """What the agent does on Hyperliquid, from its mandates, as panel
+    items: the panel's Trading section and the chat's wallet reply."""
     t = lambda key, **v: tr(locale, key, **v)  # noqa: E731
     if plan["error"]:
         return [_text(t("plan_error", reason=str(plan["error"])[:300]), "error")]
-    if plan["usd"] is None:
+    if not plan["mandates"]:
         return [_text(t("no_mandate"), "warning")]
-    usd = f"${plan['usd']:g}"
-    names = ("、" if locale == "zh" else ", ").join(plan["by"])
-    return [
-        _text(t("plan_testnet" if plan["testnet"] else "plan_mainnet", usd=usd)),
-        {"type": "value", "label": t("order_amount"), "value": t("order_by", usd=usd, names=names),
-         "help": t("order_help")},
-        _text(t("checks"), "muted"),
-    ]
+    items = [_text(t("plan_testnet" if plan["testnet"] else "plan_mainnet"))]
+    if plan["usd"] is not None:
+        usd = f"${plan['usd']:g}"
+        names = ("、" if locale == "zh" else ", ").join(plan["by"])
+        items.append({"type": "value", "label": t("order_amount"), "value": t("order_by", usd=usd, names=names),
+                      "help": t("order_help")})
+    items.append(_text(t("checks"), "muted"))
+    return items
 
 
 class Transfers:
@@ -1224,7 +1380,7 @@ def _result_text(run: Run) -> str:
     if run.decision:
         lines.append(f"Final decision: {run.decision}")
     if run.trade:
-        lines.append(f"Hyperliquid: {run.trade}")
+        lines.append(f"Hyperliquid: {trade_text(run.trade)}")
     if run.workspace_path or run.report_path:
         # Prefer the workspace path: that is what the Files API exposes.
         lines.append(f"Report saved to: {run.workspace_path or run.report_path}")
@@ -1241,6 +1397,39 @@ def _sse_comment(handler: BaseHTTPRequestHandler, text: str) -> bool:
         return True
     except (BrokenPipeError, ConnectionResetError, OSError):
         return False
+
+
+def _reply(handler: BaseHTTPRequestHandler, stream: bool, content: str) -> None:
+    """One whole answer, streamed or not."""
+    if stream:
+        _send_sse_start(handler)
+        _sse_chunk(handler, {"role": "assistant", "content": content}, None)
+        _sse_chunk(handler, {}, "stop")
+        _sse_done(handler)
+    else:
+        _send_chat_completion(handler, content)
+
+
+def _trade_reply(job: TradeJob) -> str:
+    text = f"Hyperliquid:\n{job.text()}"
+    if job.status != "done":
+        text += "\nIt goes on in the background: send 'trade status' for the rest."
+    return text
+
+
+def _await_trade(handler: BaseHTTPRequestHandler, job: TradeJob, from_channel: bool, limit: float) -> bool:
+    """Heartbeats while `job` plans and runs, up to `limit` seconds; False
+    when the client is gone (the job goes on)."""
+    deadline, last_beat = time.time() + limit, time.time()
+    while job.status != "done" and time.time() < deadline:
+        time.sleep(0.5)
+        if time.time() - last_beat >= HEARTBEAT_SECONDS:
+            alive = (_sse_comment(handler, "trading") if from_channel else
+                     _sse_chunk(handler, {"role": "assistant", "content": "…\n"}, None))
+            if not alive:
+                return False
+            last_beat = time.time()
+    return True
 
 
 def _handle_chat(handler: BaseHTTPRequestHandler, body: bytes, from_channel: bool = False) -> None:
@@ -1285,6 +1474,34 @@ def _handle_chat(handler: BaseHTTPRequestHandler, body: bytes, from_channel: boo
             _sse_done(handler)
         else:
             _send_chat_completion(handler, content)
+        return
+
+    trade = trade_command(text)
+    if trade is not None:
+        kind, instruction = trade
+        if kind == "status":
+            job = TRADES.current
+            _reply(handler, stream, f"Hyperliquid:\n{job.text()}" if job else
+                   "No plan has run yet. Send 'trade' and what to do, e.g. 'trade short 0.01 BTC at 3x'.")
+            return
+        job, started = TRADES.start("instruction", instruction=instruction)
+        if not started:
+            _reply(handler, stream, "Another plan is still running:\n" + job.text())
+            return
+        if stream:
+            _send_sse_start(handler)
+            if not _sse_chunk(handler, {"role": "assistant", "content": "Planning on Hyperliquid…\n"}, None):
+                return
+            if not _await_trade(handler, job, from_channel, TRADE_WAIT_SECONDS):
+                return
+            _sse_chunk(handler, {"role": "assistant", "content": _trade_reply(job) + "\n"}, None)
+            _sse_chunk(handler, {}, "stop")
+            _sse_done(handler)
+        else:
+            deadline = time.time() + TRADE_REPLY_SECONDS
+            while job.status != "done" and time.time() < deadline:
+                time.sleep(0.5)
+            _send_chat_completion(handler, _trade_reply(job))
         return
 
     parsed = parse_request(text)
@@ -1376,6 +1593,8 @@ def _handle_chat(handler: BaseHTTPRequestHandler, body: bytes, from_channel: boo
                 return  # client gone; run continues in background
             last_beat = time.time()
 
+    if isinstance(run.trade, TradeJob) and not _await_trade(handler, run.trade, from_channel, TRADE_WAIT_SECONDS):
+        return
     final = _result_text(run)
     _sse_chunk(handler, {"role": "assistant", "content": "\n" + final + "\n"}, None)
     _sse_chunk(handler, {}, "stop")
@@ -1429,7 +1648,7 @@ class Handler(BaseHTTPRequestHandler):
                     "decision": run.decision,
                     "report_path": run.report_path,
                     "error": run.error,
-                    "trade": run.trade,
+                    "trade": trade_text(run.trade) if run.trade else None,
                 }
             _send_json(self, 200, obj)
             return

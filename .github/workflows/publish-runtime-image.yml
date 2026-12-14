@@ -25,7 +25,7 @@ permissions:
   packages: write
 
 env:
-  SHIM_REVISION: shim12
+  SHIM_REVISION: shim13
   # hermes/: bump to release a new build of the same upstream version.
   HERMES_REVISION: nonroot4
 
