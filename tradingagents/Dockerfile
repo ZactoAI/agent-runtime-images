@@ -1,14 +1,14 @@
-# TradingAgents runtime image for ClawUp.
+# TradingAgents runtime image for Zacto.
 #
 # Upstream (TauricResearch/TradingAgents) publishes no registry image, so we
 # build one here: the pinned upstream version pip-installed into a venv, plus
-# the ClawUp gateway shim (shim/ta_shim.py) baked in.
+# the Zacto gateway shim (shim/ta_shim.py) baked in.
 #
 #   docker build --build-arg TA_VERSION=v0.7.1 \
-#     -t clawup/tradingagents:0.7.1-shim1 -f Dockerfile .
-#   (build context = this directory; ClawUp's `make build-runtime-tradingagents`
+#     -t clawup/tradingagents:0.7.1-shim11 -f Dockerfile .
+#   (build context = this directory; Zacto's `make build-runtime-tradingagents`
 #    clones this repo and does exactly this — see the repo README for the tag
-#    convention shared with ClawUp's backend/bot_runtimes.json catalog)
+#    convention shared with Zacto's backend/bot_runtimes.json catalog)
 #
 # The provisioner's bootstrap script (sh -lc) takes over PID 1, so there is
 # deliberately NO ENTRYPOINT here — same convention as the openclaw image.
@@ -16,9 +16,9 @@
 # resolution for the tradingagents runtime type.
 
 ARG TA_VERSION=v0.7.1
-# Trading on Hyperliquid (off unless TA_TRADE_HYPERLIQUID is set; see
-# shim/hl_trade.py): the Hyperliquid Python SDK in its own venv, so its
-# dependencies never meet TradingAgents'. No key is in the image: ClawUp
+# Trading on Hyperliquid after each analysis, as the agent's mandates set it
+# (see shim/hl_trade.py): the Hyperliquid Python SDK in its own venv, so its
+# dependencies never meet TradingAgents'. No key is in the image: Zacto
 # keeps the agent's wallet and signs what its mandates allow.
 ARG HL_SDK_VERSION=0.24.1
 # Chat channels (Telegram, Feishu/Lark, Slack, Discord, DingTalk, WeCom,
@@ -59,7 +59,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 COPY --from=builder /opt/venv /opt/venv
 COPY --from=builder /opt/hl /opt/hl
 COPY --from=channels /opt/channels /opt/channels
-# ClawUp gateway shim (stdlib-only; implements the 18789 /ready +
+# Zacto gateway shim (stdlib-only; implements the 18789 /ready +
 # /v1/chat/completions contract).  See design/tradingagents-runtime.md.
 COPY shim/ /opt/ta-shim/
 # Data root is created owned by appuser; the provisioner's bootstrap
@@ -70,6 +70,6 @@ RUN groupadd --gid 1000 appuser \
 USER appuser
 WORKDIR /home/appuser
 LABEL org.opencontainers.image.title="clawup-tradingagents" \
-      org.opencontainers.image.description="TradingAgents ${TA_VERSION} + ClawUp gateway shim" \
+      org.opencontainers.image.description="TradingAgents ${TA_VERSION} + Zacto gateway shim" \
       org.opencontainers.image.source="https://github.com/TauricResearch/TradingAgents" \
       org.opencontainers.image.revision="${TA_VERSION}"
