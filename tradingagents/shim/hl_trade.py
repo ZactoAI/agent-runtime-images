@@ -288,14 +288,16 @@ def holdings(address: str, testnet: bool = False) -> dict:
 def account_context(account: str, testnet: bool = False, coins: list[str] | None = None) -> dict:
     """What the planner is shown of the account and the market (stdlib): the
     account's perps (value, withdrawable, positions with leverage), its spot
-    balances, its open orders, and for each coin it holds, has orders in or
-    is asked about, the mid price, size step and maximum leverage."""
+    balances (each with the token as spot_transfer names it), its open
+    orders, and for each coin it holds, has orders in or is asked about, the
+    mid price, size step and maximum leverage."""
     perps = hyperliquid("/info", {"type": "clearinghouseState", "user": account}, testnet=testnet)
     spot = hyperliquid("/info", {"type": "spotClearinghouseState", "user": account}, testnet=testnet)
     orders = hyperliquid("/info", {"type": "frontendOpenOrders", "user": account}, testnet=testnet)
     meta = hyperliquid("/info", {"type": "meta"}, testnet=testnet)
     mids = hyperliquid("/info", {"type": "allMids"}, testnet=testnet)
-    if not all(isinstance(x, dict) for x in (perps, spot, meta, mids)) or not isinstance(orders, list):
+    spot_meta = hyperliquid("/info", {"type": "spotMeta"}, testnet=testnet)
+    if not all(isinstance(x, dict) for x in (perps, spot, meta, mids, spot_meta)) or not isinstance(orders, list):
         raise Refused("Hyperliquid answered without the account's state")
     positions = []
     for p in perps.get("assetPositions") or []:
@@ -308,6 +310,9 @@ def account_context(account: str, testnet: bool = False, coins: list[str] | None
                    for o in orders[:50] if isinstance(o, dict)]
     wanted = {c.upper() for c in coins or []} | {p["coin"].upper() for p in positions} \
         | {str(o["coin"]).upper() for o in open_orders if o.get("coin")}
+    # A spot token as spot_transfer takes it: "NAME:tokenId", by its index.
+    tokens = {t.get("index"): f"{t['name']}:{t['tokenId']}" for t in spot_meta.get("tokens") or []
+              if isinstance(t, dict) and t.get("name") and t.get("tokenId")}
     markets = {}
     for asset in meta.get("universe") or []:
         name = str((asset or {}).get("name") or "")
@@ -319,7 +324,8 @@ def account_context(account: str, testnet: bool = False, coins: list[str] | None
         "account": account,
         "perps": {"accountValue": (perps.get("marginSummary") or {}).get("accountValue"),
                   "withdrawable": perps.get("withdrawable"), "positions": positions},
-        "spot": [{k: b.get(k) for k in ("coin", "total", "hold")} for b in spot.get("balances") or [] if isinstance(b, dict)],
+        "spot": [{**{k: b.get(k) for k in ("coin", "total", "hold")}, "token": tokens.get(b.get("token"))}
+                 for b in spot.get("balances") or [] if isinstance(b, dict)],
         "open_orders": open_orders,
         "markets": markets,
     }

@@ -266,6 +266,35 @@ class Planner(unittest.TestCase):
         self.assertLess(len(human), 20000)
 
 
+class AccountContext(unittest.TestCase):
+    """What the planner is shown of the account: each spot balance names its
+    token as spot_transfer takes it, so money in spot is sent from spot."""
+
+    def test_spot_balances_name_their_token(self):
+        answers = {
+            "clearinghouseState": {"marginSummary": {"accountValue": "0.0"}, "withdrawable": "0.0",
+                                   "assetPositions": []},
+            "spotClearinghouseState": {"balances": [{"coin": "USDC", "token": 0, "total": "20.0", "hold": "0.0"},
+                                                    {"coin": "ODD", "token": 99, "total": "1.0", "hold": "0.0"}]},
+            "frontendOpenOrders": [],
+            "meta": {"universe": []},
+            "allMids": {},
+            "spotMeta": {"tokens": [{"name": "USDC", "index": 0, "tokenId": "0x" + "6d" * 16}], "universe": []},
+        }
+        with mock.patch.object(t, "hyperliquid", lambda path, body, testnet=False, **_: answers[body["type"]]):
+            context = t.account_context(ADDRESS, testnet=True)
+        self.assertEqual(context["spot"], [
+            {"coin": "USDC", "total": "20.0", "hold": "0.0", "token": "USDC:0x" + "6d" * 16},
+            {"coin": "ODD", "total": "1.0", "hold": "0.0", "token": None},
+        ])
+
+    def test_the_planner_is_told_where_money_is_sent_from(self):
+        for words in ("usd_transfer(amount, destination) sends USDC from perps",
+                      "spot_transfer(amount, destination, token) sends a spot balance",
+                      "usd_class_transfer(amount, to_perp)"):
+            self.assertIn(words, ta_plan.SYSTEM)
+
+
 class ChatCommands(unittest.TestCase):
     def test_trade_instructions_and_status(self):
         self.assertEqual(shim.trade_command("trade short 0.01 BTC at 3x"), ("plan", "short 0.01 BTC at 3x"))
