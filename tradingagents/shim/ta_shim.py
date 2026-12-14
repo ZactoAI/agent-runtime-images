@@ -644,17 +644,28 @@ def trade_settings() -> tuple[bool, float]:
     return TRADE_ENABLED, TRADE_ORDER_USD
 
 
-def save_trade_settings(trade: bool, order_usd: float) -> None:
+def shorts_allowed() -> bool:
+    """Whether a Sell with no long opens a short: off unless the owner turned
+    it on, on the agent's panel."""
+    try:
+        with open(os.path.join(DATA_ROOT, SETTINGS_FILE), encoding="utf-8") as fh:
+            return json.load(fh).get("shorts") is True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def save_trade_settings(trade: bool, order_usd: float, shorts: bool = False) -> None:
     os.makedirs(DATA_ROOT, exist_ok=True)
     path = os.path.join(DATA_ROOT, SETTINGS_FILE)
     tmp = f"{path}.{uuid.uuid4().hex[:8]}.tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump({"trade": trade, "order_usd": order_usd}, fh)
+        json.dump({"trade": trade, "order_usd": order_usd, "shorts": shorts}, fh)
     os.replace(tmp, path)
 
 
 def _trade(run: Run) -> str | None:
-    """At most one Hyperliquid order for a finished analysis (hl_trade.py).
+    """One Hyperliquid trade for a finished analysis (hl_trade.py): one order,
+    or a close sent in slices of the order size.
     None when trading is off or the ticker is not crypto quoted in dollars."""
     trade, order_usd = trade_settings()
     if not trade or hl_trade.coin_of(run.ticker) is None:
@@ -666,7 +677,7 @@ def _trade(run: Run) -> str | None:
     cmd = [
         HL_PYTHON, os.path.join(os.path.dirname(os.path.abspath(__file__)), "hl_trade.py"),
         "order", "--ticker", run.ticker, "--rating", run.decision or "", "--usd", f"{order_usd:g}",
-    ]
+    ] + (["--shorts"] if shorts_allowed() else [])
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=TRADE_TIMEOUT_SECONDS)
         lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
@@ -709,8 +720,9 @@ def wallet_reply(command: str) -> str:
     else:
         trading = (
             f"After a Buy rating on a crypto ticker this agent buys ${order_usd:g} of it on "
-            "Hyperliquid; after a Sell it closes the long. ClawUp signs each order only if every "
-            "mandate bound to this agent allows it."
+            "Hyperliquid (or closes a short); after a Sell it closes the long"
+            + (f", or sells ${order_usd:g} short" if shorts_allowed() else "")
+            + ". ClawUp signs each order only if every mandate bound to this agent allows it."
         )
     account = hl_trade.ACCOUNT
     if account and account.lower() != address.lower():
@@ -770,19 +782,25 @@ PANEL_TEXT = {
     "trading": ("自动交易", "Trading", "Operaciones"),
     "trade": ("分析完成后在 Hyperliquid 下单", "Trade on Hyperliquid after an analysis", "Operar en Hyperliquid tras un análisis"),
     "trade_help": (
-        "分析以美元计价的加密货币后：结论为买入时，按下面的金额买入；结论为卖出时，平掉多单。不开空单，也不改杠杆。每笔订单都要所有绑定的授权都允许，ClawUp 才会签名。",
-        "After an analysis of a crypto ticker quoted in dollars: a Buy buys the order size, and a Sell closes the long. It never opens a short or changes leverage. ClawUp signs each order only if every mandate bound to the agent allows it.",
-        "Tras analizar una cripto cotizada en dólares: una Compra compra el tamaño de orden y una Venta cierra el largo. Nunca abre cortos ni cambia el apalancamiento. ClawUp firma cada orden solo si todos los mandatos del agente lo permiten.",
+        "分析以美元计价的加密货币后：结论为买入时，有空单就平掉，否则按下面的金额买入；结论为卖出时，有多单就平掉。平仓按每笔金额分批下单。不改杠杆。每笔订单都要所有绑定的授权都允许，ClawUp 才会签名。",
+        "After an analysis of a crypto ticker quoted in dollars: a Buy closes a short, or else buys the order size; a Sell closes the long. A close is sent in orders of at most the order size. Leverage is never changed. ClawUp signs each order only if every mandate bound to the agent allows it.",
+        "Tras analizar una cripto cotizada en dólares: una Compra cierra un corto o, si no hay, compra el tamaño de orden; una Venta cierra el largo. Un cierre se envía en órdenes de como máximo el tamaño de orden. Nunca cambia el apalancamiento. ClawUp firma cada orden solo si todos los mandatos del agente lo permiten.",
     ),
-    "order_usd": ("每笔买入金额（美元）", "Order size (USD)", "Tamaño de orden (USD)"),
+    "shorts": ("允许开空单", "Allow shorts", "Permitir cortos"),
+    "shorts_help": (
+        "结论为卖出且没有多单时，按每笔金额开空单。空单的亏损没有上限，请用授权限制每笔和每天的金额。",
+        "A Sell with no long open sells the order size short. A short's loss has no ceiling: limit each order and each day with a mandate.",
+        "Una Venta sin largo abierto vende en corto el tamaño de orden. La pérdida de un corto no tiene techo: limita cada orden y cada día con un mandato.",
+    ),
+    "order_usd": ("每笔金额（美元）", "Order size (USD)", "Tamaño de orden (USD)"),
     "save": ("保存", "Save", "Guardar"),
     "saved": ("已保存。", "Saved.", "Guardado."),
     "bad_size": (
-        "每笔买入金额需要在 10 到 10000 美元之间（Hyperliquid 的最小订单是 10 美元）。",
+        "每笔金额需要在 10 到 10000 美元之间（Hyperliquid 的最小订单是 10 美元）。",
         "The order size must be from $10 to $10000 (Hyperliquid's minimum order is $10).",
         "El tamaño de orden debe ser de 10 a 10000 USD (la orden mínima de Hyperliquid es de 10 USD).",
     ),
-    "need_size": ("开启交易前，请先设置每笔买入金额。", "Set an order size to trade.", "Fija un tamaño de orden para operar."),
+    "need_size": ("开启交易前，请先设置每笔金额。", "Set an order size to trade.", "Fija un tamaño de orden para operar."),
     "withdraw": ("提取", "Withdraw", "Retirar"),
     "amount": ("金额（USDC）", "Amount (USDC)", "Monto (USDC)"),
     "up_to": ("最多 {amount}", "Up to {amount}", "Hasta {amount}"),
@@ -963,7 +981,9 @@ def panel_view(locale: str) -> dict:
             {"type": "toggle", "id": "trade", "label": t("trade"), "value": trade, "help": t("trade_help")},
             {"type": "input", "id": "order_usd", "label": t("order_usd"), "kind": "number",
              "value": f"{order_usd:g}" if order_usd > 0 else "", "placeholder": "25"},
-            {"type": "button", "action": "save", "label": t("save"), "inputs": ["trade", "order_usd"]},
+            {"type": "toggle", "id": "shorts", "label": t("shorts"), "value": shorts_allowed(),
+             "help": t("shorts_help")},
+            {"type": "button", "action": "save", "label": t("save"), "inputs": ["trade", "order_usd", "shorts"]},
         ]},
     ]
     if held is not None and own:
@@ -1000,8 +1020,9 @@ def panel_act(action: str, inputs: dict, locale: str) -> tuple[int, dict]:
             return 400, {"message": t("bad_size")}
         if trade and usd <= 0:
             return 400, {"message": t("need_size")}
-        save_trade_settings(trade, usd)
-        _log(f"panel: trading {'on' if trade else 'off'}, order size ${usd:g}")
+        shorts = inputs.get("shorts") is True
+        save_trade_settings(trade, usd, shorts)
+        _log(f"panel: trading {'on' if trade else 'off'}, order size ${usd:g}, shorts {'on' if shorts else 'off'}")
         return 200, {"message": t("saved"), "tone": "ok"}
     if action not in ("withdraw", "to_perps", "to_spot"):
         return 400, {"message": t("unknown")}

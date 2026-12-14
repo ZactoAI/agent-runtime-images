@@ -1,10 +1,13 @@
 """Trade on Hyperliquid after an analysis.
 
-At most one order per finished analysis, on the coin's perpetual:
+One trade per finished analysis, on the coin's perpetual, sized by the
+owner's order size in US dollars:
   * a Buy (or Overweight) rating on a crypto ticker (BTC-USD, ETH-USDT, ...)
-    buys the owner's order size, in US dollars;
-  * a Sell (or Underweight) rating closes a long position, reduce-only.
-    No shorts are opened and leverage is never changed.
+    closes a short if there is one, else buys the order size;
+  * a Sell (or Underweight) rating closes a long if there is one, else, when
+    the owner allows shorts, sells the order size short.
+A close is reduce-only, sent in slices of at most the order size, so each
+order stays within a mandate's per-order limit. Leverage is never changed.
 
 Orders are the official SDK's (hyperliquid-python-sdk's Exchange:
 market_open and market_close, IOC limits 5% through the mid), so their value
@@ -336,6 +339,35 @@ def approval(approval_id: str) -> dict:
         raise
 
 
+# The most orders one close is sent in; the rest closes at the next rating.
+MAX_SLICES = 20
+
+
+def plan(side: str, held: float, shorts: bool) -> str | None:
+    """What a rating does with the position held (its signed size):
+    "open_long", "close_short", "close_long", "open_short", or None."""
+    if side == "buy":
+        return "close_short" if held < 0 else "open_long"
+    if held > 0:
+        return "close_long"
+    return "open_short" if shorts else None
+
+
+def slices(total: float, step: float, sz_decimals: int) -> list[float]:
+    """`total` in pieces of at most `step`, each rounded to the coin's size
+    step; at most MAX_SLICES of them."""
+    unit = 10**sz_decimals
+    whole, each = round(total * unit), math.floor(step * unit)
+    if each <= 0:
+        each = whole
+    pieces = []
+    while whole > 0 and len(pieces) < MAX_SLICES:
+        piece = min(each, whole)
+        pieces.append(piece / unit)
+        whole -= piece
+    return pieces
+
+
 def allowed_by(answer: dict) -> str:
     names = [d.get("mandate") for d in answer.get("decisions") or [] if d.get("mandate")]
     return "allowed by " + ", ".join(names) if names else "allowed"
@@ -374,7 +406,23 @@ class RemoteSigner:
         return split_signature(sig)
 
 
-def place(ticker: str, rating: str, usd: float) -> dict:
+def filled(sent) -> tuple[float, float] | str:
+    """(size, average price) filled by one SDK answer, or why it was not."""
+    sent = sent if isinstance(sent, dict) else {"response": sent}
+    response = sent.get("response")  # the SDK's error answers carry text here
+    data = response.get("data") if isinstance(response, dict) else None
+    statuses = (data.get("statuses") if isinstance(data, dict) else None) or []
+    first = statuses[0] if statuses and isinstance(statuses[0], dict) else {}
+    if sent.get("status") != "ok" or not first or "error" in first:
+        return str(first.get("error") if first else response)
+    fill = first.get("filled") or {}
+    try:
+        return float(fill.get("totalSz") or 0), float(fill.get("avgPx") or 0)
+    except (TypeError, ValueError):
+        return 0.0, 0.0
+
+
+def place(ticker: str, rating: str, usd: float, shorts: bool = False) -> dict:
     import hyperliquid.exchange as sdk_exchange
     from hyperliquid.exchange import Exchange
     from hyperliquid.info import Info
@@ -389,39 +437,47 @@ def place(ticker: str, rating: str, usd: float) -> dict:
     asset = next((a for a in meta["universe"] if a["name"] == coin and not a.get("isDelisted")), None)
     if asset is None:
         return {"ok": False, "message": f"{coin} has no perpetual on Hyperliquid"}
+    positions = info.user_state(trading_account()).get("assetPositions", [])
+    held = next((float(p["position"]["szi"]) for p in positions if p["position"]["coin"] == coin), 0.0)
+    what = plan(side, held, shorts)
+    if what is None:
+        return {"ok": True, "message": f"no order: Sell, but there is no {coin} long to close (shorts are off)"}
+    mid = float(info.all_mids()[coin])
+    size = order_size(usd, mid, asset["szDecimals"])
+    if size <= 0:
+        return {"ok": False, "message": f"${usd:g} is less than one {coin} size step at {mid:g}"}
     try:
         signer = RemoteSigner(wallet_address())
     except Refused as e:
         return {"ok": False, "message": str(e)}
     exchange = Exchange(signer, BASE_URL, meta=meta, account_address=ACCOUNT or None)
     signing, sdk_exchange.sign_l1_action = sdk_exchange.sign_l1_action, signer.sign_l1_action
+    done, value, stopped = 0.0, 0.0, None
     try:
-        if side == "buy":
-            mid = float(info.all_mids()[coin])
-            size = order_size(usd, mid, asset["szDecimals"])
-            if size <= 0:
-                return {"ok": False, "message": f"${usd:g} is less than one {coin} size step at {mid:g}"}
-            sent = exchange.market_open(coin, True, size, None, SLIPPAGE)
+        if what.startswith("open"):
+            orders = [lambda: exchange.market_open(coin, what == "open_long", size, None, SLIPPAGE)]
         else:
-            positions = info.user_state(trading_account()).get("assetPositions", [])
-            held = next((float(p["position"]["szi"]) for p in positions if p["position"]["coin"] == coin), 0.0)
-            if held <= 0:
-                return {"ok": True, "message": f"no order: Sell, but there is no {coin} long to close (shorts are not opened)"}
-            sent = exchange.market_close(coin, None, None, SLIPPAGE)
+            orders = [lambda sz=sz: exchange.market_close(coin, sz, None, SLIPPAGE)
+                      for sz in slices(abs(held), size, asset["szDecimals"])]
+        for send in orders:
+            result = filled(send())
+            if isinstance(result, str):
+                stopped = f"Hyperliquid did not fill the order: {result}"
+                break
+            done, value = done + result[0], value + result[0] * result[1]
     except Refused as e:
-        return {"ok": False, "message": str(e)}
+        stopped = str(e)
     finally:
         sdk_exchange.sign_l1_action = signing
-    statuses = (((sent or {}).get("response") or {}).get("data") or {}).get("statuses") or []
-    if (sent or {}).get("status") != "ok" or not statuses or "error" in statuses[0]:
-        detail = statuses[0].get("error") if statuses else (sent or {}).get("response")
-        return {"ok": False, "message": f"Hyperliquid did not fill the order: {detail}"}
-    verb = "bought" if side == "buy" else "sold"
-    filled = statuses[0].get("filled") or {}
-    return {
-        "ok": True,
-        "message": f"{verb} {filled.get('totalSz', '?')} {coin} at {filled.get('avgPx', '?')} ({signer.why})",
-    }
+    if done <= 0:
+        return {"ok": False, "message": stopped or "Hyperliquid filled nothing"}
+    verb = {"open_long": "bought", "open_short": "sold short", "close_long": "closed the long:",
+            "close_short": "closed the short:"}[what]
+    message = f"{verb} {done:g} {coin} at {value / done:g} ({signer.why})"
+    if what.startswith("close") and done < abs(held):
+        rest = f"{abs(held) - done:g} {coin} is still open"
+        message += f"; {rest}" + (f", stopped: {stopped}" if stopped else ", for the next rating")
+    return {"ok": True, "message": message}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -432,12 +488,13 @@ def main(argv: list[str] | None = None) -> int:
     order.add_argument("--ticker", required=True)
     order.add_argument("--rating", required=True)
     order.add_argument("--usd", type=float, required=True)
+    order.add_argument("--shorts", action="store_true", help="a Sell with no long opens a short")
     args = parser.parse_args(argv)
     try:
         if args.command == "wallet":
             result = {"ok": True, "address": wallet_address(), "account": trading_account()}
         else:
-            result = place(args.ticker, args.rating, args.usd)
+            result = place(args.ticker, args.rating, args.usd, args.shorts)
     except Exception as e:  # one JSON line, whatever happens
         result = {"ok": False, "message": f"{type(e).__name__}: {e}"[:500]}
     print(json.dumps(result))

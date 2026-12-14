@@ -14,7 +14,7 @@ Upstream publishes no registry image, so it is built here:
 # from a clone of this repo):
 docker build \
   --build-arg TA_VERSION=v0.7.1 \
-  -t clawup/tradingagents:0.7.1-shim9 \
+  -t clawup/tradingagents:0.7.1-shim10 \
   -f Dockerfile .
 
 # GHCR publish: merge to main or dispatch publish-runtime-image (see repo workflow)
@@ -73,24 +73,34 @@ is connected.
 
 Off unless the owner turns it on. After an analysis of a crypto ticker quoted in dollars
 (`BTC-USD`, `ETH-USDT`, ...), the agent places at most one order on that coin's Hyperliquid
-perpetual: a Buy (or Overweight) rating buys `TA_TRADE_ORDER_USD` of it; a Sell (or
-Underweight) closes a long, reduce-only. It never opens a short or changes leverage. Each order
-is a limit order (IOC, 5% through the mid price, as the SDK's market orders are), so its value
-is stated up front. Code: `shim/hl_trade.py`, run with the Hyperliquid Python SDK in its own
+perpetual, sized by `TA_TRADE_ORDER_USD`:
+
+| Rating | Position held | What it does |
+|---|---|---|
+| Buy (or Overweight) | none or a long | buys the order size |
+| Buy | a short | closes the short |
+| Sell (or Underweight) | a long | closes the long |
+| Sell | none or a short | sells the order size short, only when the owner allowed shorts on the panel; otherwise nothing |
+
+A close is reduce-only and sent in orders no larger than the order size (at most 20), so a
+mandate's cap on one order also holds for a close. Each of them still counts toward a daily
+limit. A close stopped by a mandate or by Hyperliquid says how much is still open; the next
+rating closes more. The agent never changes leverage. Each order is a limit order (IOC, 5%
+through the mid price, as the SDK's market orders are), so its value is stated up front. Code: `shim/hl_trade.py`, run with the Hyperliquid Python SDK in its own
 venv (`/opt/hl`).
 
 A coin named on its own in chat (`BTC`, `btc`, `比特币`, `Bitcoin`) is analysed as the coin in
 dollars (`BTC-USD`), so it can be traded; a ticker may sit right against Chinese text
 (`如何交易BTC吗`).
 
-The owner turns it on and sets the order size on the agent's panel (below), which keeps them in
+The owner turns it on, sets the order size and allows shorts on the agent's panel (below), which keeps them in
 the state dir (`panel-settings.json`, backed up with the agent). Until they are saved there, the
 env sets them:
 
 | Env | Meaning |
 |---|---|
 | `TA_TRADE_HYPERLIQUID` | `1` turns trading on (until the panel's setting is saved) |
-| `TA_TRADE_ORDER_USD` | The size of a buy, in US dollars (likewise) |
+| `TA_TRADE_ORDER_USD` | The size of one order, in US dollars (likewise) |
 | `CLAWUP_API_URL` | Where the agent asks ClawUp to sign. Default `https://api.clawup.org` |
 | `TA_HL_ACCOUNT` | The Hyperliquid account traded for, e.g. your MetaMask address. Approve the agent's wallet as an API wallet of it first (Hyperliquid app → More → API); it then signs orders for that account and cannot withdraw. Default: the agent's wallet's own account |
 
@@ -99,7 +109,7 @@ in the console, where the owner sends USDC to it on Hyperliquid), and signs for 
 every mandate bound to the agent allows.
 
 An order is built by the official SDK (`hyperliquid-python-sdk`'s `Exchange`: `market_open`, and
-`market_close` for a Sell). The SDK signs with a local key, so it is given a remote signer
+`market_close` for a close). The SDK signs with a local key, so it is given a remote signer
 (`RemoteSigner` in `shim/hl_trade.py`) and signs every order through it. Each order is:
 
 1. **sent to ClawUp to sign** (`POST /api/v1/runtime/wallet/sign`, with the agent's gateway
@@ -126,7 +136,7 @@ analysis, and answered while an analysis runs. A `panel` with messages, or strea
   Hyperliquid, perps (and what is withdrawable) and spot, its positions and other spot coins;
   the trading settings; withdrawing and moving between spot and perps; and how the latest
   transfer went.
-- **Acting** (`"panel": {"action", "inputs", "locale"}`): `save` (`trade`, `order_usd`),
+- **Acting** (`"panel": {"action", "inputs", "locale"}`): `save` (`trade`, `order_usd`, `shorts`),
   `withdraw` (`amount`, `to`), `to_perps` and `to_spot` (`move_amount`).
 
 Funds move only by the owner's approval. For `withdraw` (a `usdSend` from perps) or a move (a
@@ -168,7 +178,7 @@ docker run -d --name ta-e2e \
   -e OPENCLAW_STATE_DIR=/home/appuser/.tradingagents \
   -e OPENCLAW_GATEWAY_TOKEN=e2e-token -e MOCK_KEY=mock-key \
   -p 127.0.0.1:18788:18789 \
-  clawup/tradingagents:0.7.1-shim9 \
+  clawup/tradingagents:0.7.1-shim10 \
   sh -lc "TA_MODE='compatible' TA_LLM_PROVIDER='' TA_QUICK_MODEL='mock-model' \
 TA_DEEP_MODEL='mock-model' TA_BACKEND_URL='http://host.docker.internal:9999/v1' \
 TA_API_KEY_ENV='MOCK_KEY' TA_API_KEY_RAW=\"\${MOCK_KEY:-}\" \
