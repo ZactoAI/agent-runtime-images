@@ -722,7 +722,8 @@ def wallet_reply(command: str) -> str:
             f"After a Buy rating on a crypto ticker this agent buys ${order_usd:g} of it on "
             "Hyperliquid (or closes a short); after a Sell it closes the long"
             + (f", or sells ${order_usd:g} short" if shorts_allowed() else "")
-            + ". ClawUp signs each order only if every mandate bound to this agent allows it."
+            + ". ClawUp signs each order only if every mandate bound to this agent allows it; "
+            "with no mandate, without limits."
         )
     account = hl_trade.ACCOUNT
     if account and account.lower() != address.lower():
@@ -782,9 +783,9 @@ PANEL_TEXT = {
     "trading": ("自动交易", "Trading", "Operaciones"),
     "trade": ("分析完成后在 Hyperliquid 下单", "Trade on Hyperliquid after an analysis", "Operar en Hyperliquid tras un análisis"),
     "trade_help": (
-        "分析以美元计价的加密货币后：结论为买入时，有空单就平掉，否则按下面的金额买入；结论为卖出时，有多单就平掉。平仓按每笔金额分批下单。不改杠杆。每笔订单都要所有绑定的授权都允许，ClawUp 才会签名。",
-        "After an analysis of a crypto ticker quoted in dollars: a Buy closes a short, or else buys the order size; a Sell closes the long. A close is sent in orders of at most the order size. Leverage is never changed. ClawUp signs each order only if every mandate bound to the agent allows it.",
-        "Tras analizar una cripto cotizada en dólares: una Compra cierra un corto o, si no hay, compra el tamaño de orden; una Venta cierra el largo. Un cierre se envía en órdenes de como máximo el tamaño de orden. Nunca cambia el apalancamiento. ClawUp firma cada orden solo si todos los mandatos del agente lo permiten.",
+        "分析以美元计价的加密货币后：结论为买入时，有空单就平掉，否则按下面的金额买入；结论为卖出时，有多单就平掉。平仓按每笔金额分批下单。不改杠杆。绑定了授权时，每笔订单都要所有授权都允许，ClawUp 才会签名；没有授权时不设限额。",
+        "After an analysis of a crypto ticker quoted in dollars: a Buy closes a short, or else buys the order size; a Sell closes the long. A close is sent in orders of at most the order size. Leverage is never changed. With mandates bound, ClawUp signs each order only if every one allows it; with none, without limits.",
+        "Tras analizar una cripto cotizada en dólares: una Compra cierra un corto o, si no hay, compra el tamaño de orden; una Venta cierra el largo. Un cierre se envía en órdenes de como máximo el tamaño de orden. Nunca cambia el apalancamiento. Con mandatos, ClawUp firma cada orden solo si todos lo permiten; sin ellos, sin límites.",
     ),
     "shorts": ("允许开空单", "Allow shorts", "Permitir cortos"),
     "shorts_help": (

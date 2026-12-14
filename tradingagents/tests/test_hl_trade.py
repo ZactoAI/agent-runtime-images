@@ -65,6 +65,7 @@ class Orders(unittest.TestCase):
     def test_the_mandates_that_allowed_it(self):
         self.assertEqual(t.allowed_by({"decisions": [{"mandate": "a"}, {"mandate": "b"}]}), "allowed by a, b")
         self.assertEqual(t.allowed_by({}), "allowed")
+        self.assertEqual(t.allowed_by({"signature": "0x", "mandates": []}), "no mandate")
 
 
 class Positions(unittest.TestCase):

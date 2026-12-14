@@ -105,8 +105,9 @@ env sets them:
 | `TA_HL_ACCOUNT` | The Hyperliquid account traded for, e.g. your MetaMask address. Approve the agent's wallet as an API wallet of it first (Hyperliquid app → More → API); it then signs orders for that account and cannot withdraw. Default: the agent's wallet's own account |
 
 No key is in the image. ClawUp keeps a server wallet for each agent (opened on the agent's page
-in the console, where the owner sends USDC to it on Hyperliquid), and signs for it only what
-every mandate bound to the agent allows.
+in the console, where the owner sends USDC to it on Hyperliquid), and signs for it only orders:
+with mandates bound, only those every one of them allows; with none (mandates are opt-in),
+without limits. The reply then says `no mandate` where it would name the mandates.
 
 An order is built by the official SDK (`hyperliquid-python-sdk`'s `Exchange`: `market_open`, and
 `market_close` for a close). The SDK signs with a local key, so it is given a remote signer

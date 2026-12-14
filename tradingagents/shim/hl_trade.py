@@ -370,7 +370,10 @@ def slices(total: float, step: float, sz_decimals: int) -> list[float]:
 
 def allowed_by(answer: dict) -> str:
     names = [d.get("mandate") for d in answer.get("decisions") or [] if d.get("mandate")]
-    return "allowed by " + ", ".join(names) if names else "allowed"
+    if names:
+        return "allowed by " + ", ".join(names)
+    # Mandates are opt-in: ClawUp signs an agent with none without limits.
+    return "no mandate" if answer.get("mandates") == [] else "allowed"
 
 
 class RemoteSigner:
