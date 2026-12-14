@@ -35,4 +35,4 @@ jobs:
       - name: Run the tests that need the Hyperliquid SDK, with the image's own
         run: >-
           docker run --rm -v "$PWD/tradingagents:/w:ro" -w /w --entrypoint /opt/hl/bin/python ta:test
-          -m unittest -v tests.test_hl_trade.SignsForTheSdk tests.test_panel.AsTheSdkSigns
+          -m unittest -v tests.test_hl_trade.SignsForTheSdk

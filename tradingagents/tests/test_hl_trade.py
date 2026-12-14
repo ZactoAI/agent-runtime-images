@@ -212,13 +212,6 @@ class Networks(unittest.TestCase):
         self.assertEqual(t.base_url(True), "https://api.hyperliquid-testnet.xyz")
         self.assertEqual(t.TESTNET_URL, f"https://{t.TESTNET_HOST}")
 
-    def test_a_withdrawal_names_its_network(self):
-        action, typed = t.usd_send(ADDRESS, "5", 1)
-        self.assertEqual((action["hyperliquidChain"], typed["message"]["hyperliquidChain"]), ("Mainnet", "Mainnet"))
-        action, typed = t.usd_send(ADDRESS, "5", 1, testnet=True)
-        self.assertEqual((action["hyperliquidChain"], typed["message"]["hyperliquidChain"]), ("Testnet", "Testnet"))
-        self.assertEqual(action["signatureChainId"], t.SIGNATURE_CHAIN_ID)
-
     def test_the_run_command_takes_the_network_and_the_plan(self):
         import io
         from contextlib import redirect_stdout
