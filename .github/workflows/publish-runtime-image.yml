@@ -11,7 +11,7 @@
 # warns). Change the shim and leave SHIM_REVISION alone, and nothing new is
 # released under the catalog's reference.
 #
-# ClawUp's catalog (backend/bot_runtimes.json, tradingagents.default_image)
+# Zacto's catalog (backend/bot_runtimes.json, tradingagents.default_image)
 # must carry the SAME reference — keep them in sync when bumping.
 name: publish-runtime-image
 
@@ -25,7 +25,7 @@ permissions:
   packages: write
 
 env:
-  SHIM_REVISION: shim10
+  SHIM_REVISION: shim11
   # hermes/: bump to release a new build of the same upstream version.
   HERMES_REVISION: nonroot4
 

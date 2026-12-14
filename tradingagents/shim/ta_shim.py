@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""ClawUp gateway shim for TradingAgents.
+"""Zacto gateway shim for TradingAgents.
 
-Adapts ClawUp's runtime gateway contract to the TradingAgents CLI:
+Adapts Zacto's runtime gateway contract to the TradingAgents CLI:
 
   * listens on :18789 (the port the provisioner hardcodes for every runtime)
   * GET  /ready                  -> {"ready": true}
   * POST /v1/chat/completions    -> OpenAI-compatible, Bearer-authenticated
   * GET  /v1/ta/status           -> machine-readable run status (same auth)
   * a chat request with a `panel` object and no messages is the owner's
-    panel in the ClawUp console (ClawUp's design/agent-panel.md): the wallet
-    on Hyperliquid, the trading settings, and moving funds by the owner's
-    approval. It is answered with panel JSON, also while an analysis runs.
+    panel in the Zacto console (Zacto's design/agent-panel.md): the wallet
+    on Hyperliquid, what its mandates make the agent trade, and withdrawing
+    by the owner's approval. It is answered with panel JSON, also while an
+    analysis runs.
 
 Design rules:
 
@@ -23,9 +24,10 @@ Design rules:
    passed through the documented TRADINGAGENTS_* environment variables only,
    so the shim survives upstream Python-API churn.
 3. **Stdlib only.**  The image already carries TradingAgents' heavy
-   dependency tree; the shim adds nothing to it.  Trading (optional, off
-   unless TA_TRADE_HYPERLIQUID is set) runs in hl_trade.py, in its own venv
-   with the Hyperliquid SDK, signed by the agent's ClawUp wallet.
+   dependency tree; the shim adds nothing to it.  Trading runs in
+   hl_trade.py, in its own venv with the Hyperliquid SDK, signed by the
+   agent's Zacto wallet; the mandates bound to the agent set the order
+   amount, the network and the limits.
 
 Configuration arrives as TA_* env vars exported by the provisioner's
 bootstrap script (see runtime-provisioner/scripts.go, buildTradingAgentsBootstrap).
@@ -67,20 +69,11 @@ REPORT_TAIL_CHARS = int(os.environ.get("TA_SHIM_REPORT_TAIL_CHARS", "3000"))
 LOG_TAIL_LINES = 200
 MODEL_LABEL = "tradingagents-shim"
 
-# Trading on Hyperliquid after an analysis (hl_trade.py). Off by default.
+# Trading on Hyperliquid after an analysis (hl_trade.py), as the agent's
+# mandates set it (hl_trade.trading_plan).
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import hl_trade  # noqa: E402  (stdlib at import; the SDK runs in HL_PYTHON)
 
-# The defaults until the owner saves the settings on the agent's panel, which
-# keeps them in the state dir (trade_settings).
-TRADE_ENABLED = os.environ.get("TA_TRADE_HYPERLIQUID", "").strip().lower() in ("1", "true", "yes")
-try:
-    TRADE_ORDER_USD = float(os.environ.get("TA_TRADE_ORDER_USD", "0") or 0)
-except ValueError:
-    TRADE_ORDER_USD = 0.0
-SETTINGS_FILE = "panel-settings.json"
-# Hyperliquid's minimum order, and a cap (as ClawUp's catalog had them).
-MIN_ORDER_USD, MAX_ORDER_USD = 10.0, 10_000.0
 HL_PYTHON = os.environ.get("TA_HL_PYTHON", "/opt/hl/bin/python")
 TRADE_TIMEOUT_SECONDS = 120
 
@@ -319,8 +312,8 @@ HELP_TEXT = (
     "You can ask me for progress at any time.\n"
     "After a run finishes, asking about the same ticker returns its saved result — "
     "to run it again, name an explicit date or say 're-run'.\n"
-    "Trading on Hyperliquid (when the owner has turned it on): 'wallet' shows this agent's "
-    "wallet and what it will do."
+    "With a trading mandate bound, a crypto analysis is followed by at most one order on "
+    "Hyperliquid, by its rating: 'wallet' shows this agent's wallet and what it will do."
 )
 
 
@@ -399,7 +392,7 @@ def build_cli_env() -> dict:
     env["TRADINGAGENTS_IN_DOCKER"] = "1"
     env["TRADINGAGENTS_NO_UPDATE_CHECK"] = "1"
     env["PYTHONUNBUFFERED"] = "1"
-    env.setdefault("SEC_EDGAR_USER_AGENT", "ClawUp platform (managed TradingAgents runtime)")
+    env.setdefault("SEC_EDGAR_USER_AGENT", "Zacto platform (managed TradingAgents runtime)")
 
     if cfg["mode"] == "compatible":
         env["TRADINGAGENTS_LLM_PROVIDER"] = "openai_compatible"
@@ -414,7 +407,7 @@ def build_cli_env() -> dict:
         # key env (ANTHROPIC_API_KEY, OPENAI_API_KEY, …), which the backend
         # already injects into the container env.
         env["TRADINGAGENTS_LLM_PROVIDER"] = cfg["llm_provider"]
-        # ClawUp names the Google key GEMINI_API_KEY, but TradingAgents'
+        # Zacto names the Google key GEMINI_API_KEY, but TradingAgents'
         # native "google" provider reads GOOGLE_API_KEY — alias it.
         if (
             cfg["llm_provider"] == "google"
@@ -627,57 +620,29 @@ def _extract_decision(run: Run) -> None:
             return
 
 
-def trade_settings() -> tuple[bool, float]:
-    """(trading on, the order size in dollars): what the owner saved on the
-    agent's panel, else the TA_TRADE_* defaults."""
-    try:
-        with open(os.path.join(DATA_ROOT, SETTINGS_FILE), encoding="utf-8") as fh:
-            saved = json.load(fh)
-        usd = float(saved.get("order_usd") or 0)
-        if 0 <= usd <= MAX_ORDER_USD:
-            return saved.get("trade") is True, usd
-        _log("panel settings: an order size out of range; using the defaults")
-    except FileNotFoundError:
-        pass
-    except (OSError, ValueError, TypeError, AttributeError) as exc:
-        _log(f"panel settings unreadable ({exc}); using the defaults")
-    return TRADE_ENABLED, TRADE_ORDER_USD
-
-
-def shorts_allowed() -> bool:
-    """Whether a Sell with no long opens a short: off unless the owner turned
-    it on, on the agent's panel."""
-    try:
-        with open(os.path.join(DATA_ROOT, SETTINGS_FILE), encoding="utf-8") as fh:
-            return json.load(fh).get("shorts") is True
-    except (OSError, ValueError, AttributeError):
-        return False
-
-
-def save_trade_settings(trade: bool, order_usd: float, shorts: bool = False) -> None:
-    os.makedirs(DATA_ROOT, exist_ok=True)
-    path = os.path.join(DATA_ROOT, SETTINGS_FILE)
-    tmp = f"{path}.{uuid.uuid4().hex[:8]}.tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump({"trade": trade, "order_usd": order_usd, "shorts": shorts}, fh)
-    os.replace(tmp, path)
+def _trade_note(run: Run) -> str:
+    """The line a run's start adds for a ticker it may trade: "sell my ETH"
+    starts an analysis, and the analysis decides."""
+    return "\nThe trade, if any, follows the analysis's rating." if hl_trade.coin_of(run.ticker) else ""
 
 
 def _trade(run: Run) -> str | None:
-    """One Hyperliquid trade for a finished analysis (hl_trade.py): one order,
-    or a close sent in slices of the order size.
-    None when trading is off or the ticker is not crypto quoted in dollars."""
-    trade, order_usd = trade_settings()
-    if not trade or hl_trade.coin_of(run.ticker) is None:
+    """At most one Hyperliquid order for a finished analysis (hl_trade.py), as
+    the agent's trading mandate sets it; none without one. None when the
+    ticker is not crypto quoted in dollars."""
+    if hl_trade.coin_of(run.ticker) is None:
         return None
     if hl_trade.side_of(run.decision) is None:
         return f"no order: the rating is {run.decision or 'unknown'}"
-    if order_usd <= 0:
-        return "no order: no order size is set (on the agent's panel)"
+    plan = hl_trade.mandate_plan()
+    if plan["error"] or plan["usd"] is None:
+        message = tr("en", "plan_error", reason=plan["error"]) if plan["error"] else tr("en", "no_mandate")
+        _log(f"trade {run.ticker} {run.decision}: {message}")
+        return f"not traded: {message}"
     cmd = [
         HL_PYTHON, os.path.join(os.path.dirname(os.path.abspath(__file__)), "hl_trade.py"),
-        "order", "--ticker", run.ticker, "--rating", run.decision or "", "--usd", f"{order_usd:g}",
-    ] + (["--shorts"] if shorts_allowed() else [])
+        "order", "--ticker", run.ticker, "--rating", run.decision or "", "--usd", f"{plan['usd']:g}",
+    ] + (["--testnet"] if plan["testnet"] else [])
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=TRADE_TIMEOUT_SECONDS)
         lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
@@ -703,28 +668,18 @@ def wallet_command(text: str) -> str | None:
 
 
 def wallet_reply(command: str) -> str:
-    """The agent's wallet, kept by ClawUp, and what the agent will do with it."""
+    """The agent's wallet, kept by Zacto, and what the agent will do with it."""
     try:
         address = hl_trade.wallet_address()
     except hl_trade.Refused as e:
         if e.code == "WALLET_NOT_CREATED":
-            return "No wallet yet. Its owner opens it on the agent's page in the ClawUp console."
-        # Anything else (ClawUp unreachable, the token refused) is not a
+            return "The wallet is not ready yet; try again shortly."
+        # Anything else (Zacto unreachable, the token refused) is not a
         # missing wallet: say what it is, or the owner looks in the wrong place.
-        return f"Could not get this agent's wallet from ClawUp: {e}"
-    trade, order_usd = trade_settings()
-    if not trade:
-        trading = "Trading is off for this agent."
-    elif order_usd <= 0:
-        trading = "Trading is on, but no order size is set, so nothing is traded."
-    else:
-        trading = (
-            f"After a Buy rating on a crypto ticker this agent buys ${order_usd:g} of it on "
-            "Hyperliquid (or closes a short); after a Sell it closes the long"
-            + (f", or sells ${order_usd:g} short" if shorts_allowed() else "")
-            + ". ClawUp signs each order only if every mandate bound to this agent allows it; "
-            "with no mandate, without limits."
-        )
+        return f"Could not get this agent's wallet from Zacto: {e}"
+    plan = hl_trade.mandate_plan()
+    trading = " ".join(i["text"] if i["type"] == "text" else f"{i['label']}: {i['value']}."
+                       for i in plan_items(plan, "en"))
     account = hl_trade.ACCOUNT
     if account and account.lower() != address.lower():
         trades_for = (
@@ -732,12 +687,13 @@ def wallet_reply(command: str) -> str:
             f"{address} as an API wallet."
         )
     else:
-        trades_for = " It trades for its own Hyperliquid account: send USDC to it there."
-    return f"Wallet: {address} (kept by ClawUp).{trades_for} {trading}"
+        where = "Hyperliquid testnet" if plan["testnet"] else "Hyperliquid"
+        trades_for = f" It trades for its own account on {where}: send USDC to it there."
+    return f"Wallet: {address} (kept by Zacto).{trades_for} {trading}"
 
 
 # ---------------------------------------------------------------------------
-# The owner's panel (a chat request with a `panel` object; ClawUp's
+# The owner's panel (a chat request with a `panel` object; Zacto's
 # design/agent-panel.md)
 # ---------------------------------------------------------------------------
 
@@ -745,16 +701,17 @@ LOCALES = ("zh", "en", "es")
 PANEL_TEXT = {
     "title": ("交易", "Trading", "Trading"),
     "wallet": ("Hyperliquid 钱包", "Wallet on Hyperliquid", "Billetera en Hyperliquid"),
+    "wallet_testnet": ("Hyperliquid 测试网钱包", "Wallet on Hyperliquid testnet", "Billetera en la testnet de Hyperliquid"),
     "address": ("地址", "Address", "Dirección"),
     "no_wallet": (
-        "这个 Agent 还没有钱包。请在它的卡片上点「钱包」打开。",
-        "This agent has no wallet yet. Open it with the Wallet button on its card.",
-        "Este agente aún no tiene billetera. Ábrela con el botón Billetera de su tarjeta.",
+        "钱包还没准备好，请稍后再试。",
+        "The wallet is not ready yet; try again shortly.",
+        "La billetera aún no está lista; inténtalo de nuevo en un momento.",
     ),
     "wallet_error": (
-        "暂时无法从 ClawUp 取得钱包：{reason}",
-        "Could not get the wallet from ClawUp: {reason}",
-        "No se pudo obtener la billetera de ClawUp: {reason}",
+        "暂时无法从 Zacto 取得钱包：{reason}",
+        "Could not get the wallet from Zacto: {reason}",
+        "No se pudo obtener la billetera de Zacto: {reason}",
     ),
     "balance_error": (
         "暂时读不到余额：{reason}",
@@ -767,41 +724,77 @@ PANEL_TEXT = {
         "Opera para la cuenta {account}, como su billetera API, y los fondos de abajo son de esa cuenta. Muévelos en Hyperliquid.",
     ),
     "perps": ("合约账户", "Perps", "Perpetuos"),
-    "perps_help": (
-        "可提取 {amount} USDC，其余是持仓保证金。",
-        "{amount} USDC withdrawable; the rest is margin for open positions.",
-        "{amount} USDC retirables; el resto es margen de posiciones abiertas.",
+    "withdrawable": ("可提取", "Withdrawable", "Retirable"),
+    "withdrawable_help": (
+        "合约账户里其余的是持仓保证金。",
+        "The rest of perps is margin for open positions.",
+        "El resto de perpetuos es margen de posiciones abiertas.",
+    ),
+    "on_mainnet": ("在 Hyperliquid 上", "on Hyperliquid", "en Hyperliquid"),
+    "on_testnet": ("在 Hyperliquid 测试网上", "on Hyperliquid testnet", "en la testnet de Hyperliquid"),
+    "held_position": ("{coins} 的持仓", "an open {coins} position", "una posición abierta en {coins}"),
+    "held_positions": ("{coins} 的持仓", "open {coins} positions", "posiciones abiertas en {coins}"),
+    "before_delete": (
+        "这个 Agent 的钱包{where}还有 {what}。请先在这里提取：Agent 删除后，这些资金就无法再转回。",
+        "This agent's wallet still holds {what} {where}. Withdraw it here first: once the agent is deleted, it can't send it back.",
+        "La billetera de este agente aún tiene {what} {where}. Retíralo aquí primero: una vez eliminado el agente, no podrá devolverlo.",
+    ),
+    "before_delete_unknown": (
+        "无法确认这个 Agent 的钱包{where}是否还有资金。删除 Agent 前请先确认。",
+        "This agent's wallet could not be checked for funds {where}. Check it before deleting the agent.",
+        "No se pudo comprobar si la billetera de este agente tiene fondos {where}. Compruébalo antes de eliminar el agente.",
     ),
     "spot": ("现货账户", "Spot", "Spot"),
+    "spot_note": (
+        "Agent 只用合约账户交易，现货账户里的 USDC 不会用到。",
+        "The agent trades from perps; spot USDC is not used.",
+        "El agente opera desde perpetuos; el USDC en spot no se usa.",
+    ),
     "positions": ("持仓", "Positions", "Posiciones"),
     "other_spot": ("其他现货", "Other spot", "Otros spot"),
     "fund": (
-        "充值：在 Hyperliquid 上，从你自己的账户用「发送」把 USDC 转到这个地址。",
-        "To fund it, send USDC to this address on Hyperliquid (Send, from your own account).",
-        "Para depositar, envía USDC a esta dirección en Hyperliquid (Enviar, desde tu propia cuenta).",
+        "充值：在 Hyperliquid 上，从你自己的账户用「发送」把 USDC 转到这个地址。资金会进入合约账户，Agent 就用它交易。",
+        "To fund it, send USDC to this address on Hyperliquid (Send, from your own account). It lands in perps, where the agent trades.",
+        "Para depositar, envía USDC a esta dirección en Hyperliquid (Enviar, desde tu propia cuenta). Llega a perpetuos, desde donde opera el agente.",
+    ),
+    "fund_testnet": (
+        "充值：在 Hyperliquid 测试网上，从你自己的账户用「发送」把 USDC 转到这个地址。资金会进入合约账户，Agent 就用它交易。",
+        "To fund it, send USDC to this address on Hyperliquid testnet (Send, from your own account). It lands in perps, where the agent trades.",
+        "Para depositar, envía USDC a esta dirección en la testnet de Hyperliquid (Enviar, desde tu propia cuenta). Llega a perpetuos, desde donde opera el agente.",
     ),
     "trading": ("自动交易", "Trading", "Operaciones"),
-    "trade": ("分析完成后在 Hyperliquid 下单", "Trade on Hyperliquid after an analysis", "Operar en Hyperliquid tras un análisis"),
-    "trade_help": (
-        "分析以美元计价的加密货币后：结论为买入时，有空单就平掉，否则按下面的金额买入；结论为卖出时，有多单就平掉。平仓按每笔金额分批下单。不改杠杆。绑定了授权时，每笔订单都要所有授权都允许，ClawUp 才会签名；没有授权时不设限额。",
-        "After an analysis of a crypto ticker quoted in dollars: a Buy closes a short, or else buys the order size; a Sell closes the long. A close is sent in orders of at most the order size. Leverage is never changed. With mandates bound, ClawUp signs each order only if every one allows it; with none, without limits.",
-        "Tras analizar una cripto cotizada en dólares: una Compra cierra un corto o, si no hay, compra el tamaño de orden; una Venta cierra el largo. Un cierre se envía en órdenes de como máximo el tamaño de orden. Nunca cambia el apalancamiento. Con mandatos, ClawUp firma cada orden solo si todos lo permiten; sin ellos, sin límites.",
+    "plan_mainnet": (
+        "每次分析完以美元计价的加密货币后，最多下一笔不超过 {usd} 的订单：结论为买入时买入（若持有空单，则平空）；结论为卖出时平掉多单。不开空单。在 Hyperliquid 上交易。",
+        "After each analysis of a crypto ticker quoted in dollars, at most one order of up to {usd}: a Buy buys (or closes a short), a Sell closes the long. It does not open shorts. On Hyperliquid.",
+        "Tras cada análisis de una cripto cotizada en dólares, como máximo una orden de hasta {usd}: una Compra compra (o cierra un corto) y una Venta cierra el largo. No abre cortos. En Hyperliquid.",
     ),
-    "shorts": ("允许开空单", "Allow shorts", "Permitir cortos"),
-    "shorts_help": (
-        "结论为卖出且没有多单时，按每笔金额开空单。空单的亏损没有上限，请用授权限制每笔和每天的金额。",
-        "A Sell with no long open sells the order size short. A short's loss has no ceiling: limit each order and each day with a mandate.",
-        "Una Venta sin largo abierto vende en corto el tamaño de orden. La pérdida de un corto no tiene techo: limita cada orden y cada día con un mandato.",
+    "plan_testnet": (
+        "每次分析完以美元计价的加密货币后，最多下一笔不超过 {usd} 的订单：结论为买入时买入（若持有空单，则平空）；结论为卖出时平掉多单。不开空单。在 Hyperliquid 测试网上交易。",
+        "After each analysis of a crypto ticker quoted in dollars, at most one order of up to {usd}: a Buy buys (or closes a short), a Sell closes the long. It does not open shorts. On Hyperliquid testnet.",
+        "Tras cada análisis de una cripto cotizada en dólares, como máximo una orden de hasta {usd}: una Compra compra (o cierra un corto) y una Venta cierra el largo. No abre cortos. En la testnet de Hyperliquid.",
     ),
-    "order_usd": ("每笔金额（美元）", "Order size (USD)", "Tamaño de orden (USD)"),
-    "save": ("保存", "Save", "Guardar"),
-    "saved": ("已保存。", "Saved.", "Guardado."),
-    "bad_size": (
-        "每笔金额需要在 10 到 10000 美元之间（Hyperliquid 的最小订单是 10 美元）。",
-        "The order size must be from $10 to $10000 (Hyperliquid's minimum order is $10).",
-        "El tamaño de orden debe ser de 10 a 10000 USD (la orden mínima de Hyperliquid es de 10 USD).",
+    "no_mandate": (
+        "没有绑定交易授权，Agent 不会交易。给它绑定一个交易授权（Trade listed symbols）后才会交易。",
+        "No trading mandate is bound, so the agent does not trade. Bind one (Trade listed symbols) to the agent to let it trade.",
+        "No hay ningún mandato de trading vinculado, así que el agente no opera. Vincula uno (Trade listed symbols) al agente para que opere.",
     ),
-    "need_size": ("开启交易前，请先设置每笔金额。", "Set an order size to trade.", "Fija un tamaño de orden para operar."),
+    "order_amount": ("每笔金额", "Order amount", "Monto por orden"),
+    "order_by": ("{usd}（授权 {names}）", "{usd} (mandate {names})", "{usd} (mandato {names})"),
+    "order_help": (
+        "每笔订单不超过这个金额，更大的仓位在之后的分析里继续平。不改杠杆。",
+        "No order is larger; a larger position is closed over the next analyses. Leverage is never changed.",
+        "Ninguna orden es mayor; una posición mayor se cierra en los análisis siguientes. Nunca cambia el apalancamiento.",
+    ),
+    "checks": (
+        "Zacto 会按绑定到这个 Agent 的所有授权逐笔核查订单（限额、每日总额、网络），不允许的一律拒绝。",
+        "Zacto checks each order against every mandate bound to the agent (limits, daily total, network) and refuses what they don't allow.",
+        "Zacto revisa cada orden contra todos los mandatos vinculados al agente (límites, total diario, red) y rechaza lo que no permiten.",
+    ),
+    "plan_error": (
+        "读不到这个 Agent 的授权，所以不会下单：{reason}",
+        "The agent's mandates cannot be read from Zacto, so it places no order: {reason}",
+        "No se pueden leer los mandatos del agente en Zacto, así que no coloca órdenes: {reason}",
+    ),
     "withdraw": ("提取", "Withdraw", "Retirar"),
     "amount": ("金额（USDC）", "Amount (USDC)", "Monto (USDC)"),
     "up_to": ("最多 {amount}", "Up to {amount}", "Hasta {amount}"),
@@ -812,14 +805,10 @@ PANEL_TEXT = {
         "Tu propia dirección en Hyperliquid, como la de MetaMask.",
     ),
     "withdraw_help": (
-        "从合约账户在 Hyperliquid 上转出，不经过任何链，也不需要 gas。每次提取都要你在 ClawUp 里批准，Agent 自己无法转出资金。Hyperliquid 可能对一个账户的第一笔转出一次性收取 1 USDC。",
-        "Sent from perps on Hyperliquid: no chain and no gas. You approve each withdrawal in ClawUp; the agent cannot move funds on its own. Hyperliquid may charge 1 USDC, once, on an account's first transfer out.",
-        "Se envía desde perpetuos en Hyperliquid: sin cadena ni gas. Apruebas cada retiro en ClawUp; el agente no puede mover fondos por su cuenta. Hyperliquid puede cobrar 1 USDC, una vez, en la primera transferencia de salida de una cuenta.",
+        "从合约账户在 Hyperliquid 上转出，不经过任何链，也不需要 gas。每次提取都要你在 Zacto 里批准，Agent 自己无法转出资金。Hyperliquid 可能对一个账户的第一笔转出一次性收取 1 USDC。",
+        "Sent from perps on Hyperliquid: no chain and no gas. You approve each withdrawal in Zacto; the agent cannot move funds on its own. Hyperliquid may charge 1 USDC, once, on an account's first transfer out.",
+        "Se envía desde perpetuos en Hyperliquid: sin cadena ni gas. Apruebas cada retiro en Zacto; el agente no puede mover fondos por su cuenta. Hyperliquid puede cobrar 1 USDC, una vez, en la primera transferencia de salida de una cuenta.",
     ),
-    "move": ("现货与合约之间划转", "Move between spot and perps", "Mover entre spot y perpetuos"),
-    "to_perps": ("现货 → 合约", "Spot → perps", "Spot → perpetuos"),
-    "to_spot": ("合约 → 现货", "Perps → spot", "Perpetuos → spot"),
-    "move_help": ("每次划转都要你在 ClawUp 里批准。", "You approve each move in ClawUp.", "Apruebas cada movimiento en ClawUp."),
     "bad_amount": (
         "请输入大于 0、最多 6 位小数的金额。",
         "Enter an amount above 0, with at most 6 decimals.",
@@ -841,15 +830,10 @@ PANEL_TEXT = {
         "Send {amount} USDC from the agent's perps on Hyperliquid to {to}.",
         "Enviar {amount} USDC de los perpetuos del agente en Hyperliquid a {to}.",
     ),
-    "summary_to_perps": (
-        "在 Agent 的 Hyperliquid 账户里，把 {amount} USDC 从现货转到合约。",
-        "Move {amount} USDC from spot to perps in the agent's Hyperliquid account.",
-        "Mover {amount} USDC de spot a perpetuos en la cuenta de Hyperliquid del agente.",
-    ),
-    "summary_to_spot": (
-        "在 Agent 的 Hyperliquid 账户里，把 {amount} USDC 从合约转到现货。",
-        "Move {amount} USDC from perps to spot in the agent's Hyperliquid account.",
-        "Mover {amount} USDC de perpetuos a spot en la cuenta de Hyperliquid del agente.",
+    "summary_withdraw_testnet": (
+        "从 Agent 在 Hyperliquid 测试网的合约账户转出 {amount} USDC 到 {to}。",
+        "Send {amount} USDC from the agent's perps on Hyperliquid testnet to {to}.",
+        "Enviar {amount} USDC de los perpetuos del agente en la testnet de Hyperliquid a {to}.",
     ),
     "status_pending": ("等待你批准：{what}", "Waiting for your approval: {what}", "Esperando tu aprobación: {what}"),
     "status_sent": ("已完成：{what}", "Done: {what}", "Hecho: {what}"),
@@ -859,12 +843,30 @@ PANEL_TEXT = {
 }
 ADDRESS_RE = re.compile(r"0x[0-9a-fA-F]{40}")
 APPROVAL_POLL_SECONDS = 2.0
-APPROVAL_WATCH_SECONDS = 15 * 60  # past ClawUp's 10-minute expiry
+APPROVAL_WATCH_SECONDS = 15 * 60  # past Zacto's 10-minute expiry
 
 
 def tr(locale: str, key: str, **values) -> str:
     text = PANEL_TEXT[key][LOCALES.index(locale) if locale in LOCALES else 1]
     return text.format(**values) if values else text
+
+
+def plan_items(plan: dict, locale: str) -> list[dict]:
+    """What the agent does after its next analysis, from its mandates, as
+    panel items: the panel's Trading section and the chat's wallet reply."""
+    t = lambda key, **v: tr(locale, key, **v)  # noqa: E731
+    if plan["error"]:
+        return [_text(t("plan_error", reason=str(plan["error"])[:300]), "error")]
+    if plan["usd"] is None:
+        return [_text(t("no_mandate"), "warning")]
+    usd = f"${plan['usd']:g}"
+    names = ("、" if locale == "zh" else ", ").join(plan["by"])
+    return [
+        _text(t("plan_testnet" if plan["testnet"] else "plan_mainnet", usd=usd)),
+        {"type": "value", "label": t("order_amount"), "value": t("order_by", usd=usd, names=names),
+         "help": t("order_help")},
+        _text(t("checks"), "muted"),
+    ]
 
 
 class Transfers:
@@ -934,13 +936,42 @@ def _text(text: str, tone: str = "normal") -> dict:
     return {"type": "text", "text": text, "tone": tone}
 
 
-def panel_view(locale: str) -> dict:
-    """The panel: the wallet's funds on Hyperliquid, the trading settings, and
-    (when the wallet trades for its own account) withdrawing and moving funds."""
+def _listed(parts: list[str], locale: str) -> str:
+    """'a', 'a and b', 'a, b and c' in the owner's language."""
+    if locale == "zh":
+        return "、".join(parts)
+    last = " y " if locale == "es" else " and "
+    return parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + last + parts[-1]
+
+
+def before_delete(held: dict | None, testnet: bool, locale: str) -> str | None:
+    """What the console must say before it deletes the agent: what its wallet
+    still holds (USDC from a cent, an open position, any other spot coin),
+    or that it could not be checked (held None); None when it is empty."""
     t = lambda key, **v: tr(locale, key, **v)  # noqa: E731
-    trade, order_usd = trade_settings()
+    where = t("on_testnet" if testnet else "on_mainnet")
+    if held is None:
+        return t("before_delete_unknown", where=where)
+    parts = []
+    usdc = max(0, held["perps"]) + held["spot_usdc"]
+    if usdc >= 10_000:  # a cent, in millionths
+        parts.append(f"{hl_trade.shown(usdc)} USDC")
+    if held["positions"]:
+        coins = _listed([c for c, _ in held["positions"]], locale)
+        parts.append(t("held_positions" if len(held["positions"]) > 1 else "held_position", coins=coins))
+    parts += [f"{total} {coin}" for coin, total in held["spot"]]
+    return t("before_delete", what=_listed(parts, locale), where=where) if parts else None
+
+
+def panel_view(locale: str) -> dict:
+    """The panel: the wallet's funds on Hyperliquid (on the network its
+    mandates trade on), what the mandates make the agent trade (read only),
+    and withdrawing, when the wallet trades for its own account."""
+    t = lambda key, **v: tr(locale, key, **v)  # noqa: E731
+    plan = hl_trade.mandate_plan()
+    testnet = plan["testnet"]
     wallet: list = []
-    address, own, held = None, True, None
+    address, own, held, wallet_held = None, True, None, None
     try:
         address = hl_trade.wallet_address()
     except hl_trade.Refused as exc:
@@ -955,15 +986,24 @@ def panel_view(locale: str) -> dict:
             own = account.lower() == address.lower()
             if not own:
                 wallet.append(_text(t("api_wallet", account=account), "muted"))
-            held = hl_trade.holdings(account)
+            held = hl_trade.holdings(account, testnet=testnet)
         except hl_trade.Refused as exc:
             wallet.append(_text(t("balance_error", reason=str(exc)[:300]), "error"))
+        # What a delete would lose is the wallet's own, not an account it trades for.
+        wallet_held = held if own else None
+        if not own:
+            try:
+                wallet_held = hl_trade.holdings(address, testnet=testnet)
+            except hl_trade.Refused:
+                pass
     if held is not None:
-        perps = {"type": "value", "label": t("perps"), "value": f"{hl_trade.shown(held['perps'])} USDC"}
+        wallet.append({"type": "value", "label": t("perps"), "value": f"{hl_trade.shown(held['perps'])} USDC"})
         if held["withdrawable"] != held["perps"]:
-            perps["help"] = t("perps_help", amount=hl_trade.shown(held["withdrawable"]))
-        wallet.append(perps)
-        wallet.append({"type": "value", "label": t("spot"), "value": f"{hl_trade.shown(held['spot_usdc'])} USDC"})
+            wallet.append({"type": "value", "label": t("withdrawable"),
+                           "value": f"{hl_trade.shown(held['withdrawable'])} USDC", "help": t("withdrawable_help")})
+        if held["spot_usdc"]:
+            wallet.append({"type": "value", "label": t("spot"), "value": f"{hl_trade.shown(held['spot_usdc'])} USDC"})
+            wallet.append(_text(t("spot_note"), "muted"))
         if held["positions"]:
             wallet.append({"type": "value", "label": t("positions"),
                            "value": " · ".join(f"{c} {s}" for c, s in held["positions"])[:200]})
@@ -971,21 +1011,14 @@ def panel_view(locale: str) -> dict:
             wallet.append({"type": "value", "label": t("other_spot"),
                            "value": " · ".join(f"{c} {s}" for c, s in held["spot"])[:200]})
     if address and own:
-        wallet.append(_text(t("fund"), "muted"))
+        wallet.append(_text(t("fund_testnet" if testnet else "fund"), "muted"))
     latest = TRANSFERS.shown(locale)
     if latest:
         wallet.append(latest)
 
     sections = [
-        {"title": t("wallet"), "items": wallet},
-        {"title": t("trading"), "items": [
-            {"type": "toggle", "id": "trade", "label": t("trade"), "value": trade, "help": t("trade_help")},
-            {"type": "input", "id": "order_usd", "label": t("order_usd"), "kind": "number",
-             "value": f"{order_usd:g}" if order_usd > 0 else "", "placeholder": "25"},
-            {"type": "toggle", "id": "shorts", "label": t("shorts"), "value": shorts_allowed(),
-             "help": t("shorts_help")},
-            {"type": "button", "action": "save", "label": t("save"), "inputs": ["trade", "order_usd", "shorts"]},
-        ]},
+        {"title": t("wallet_testnet" if testnet else "wallet"), "items": wallet},
+        {"title": t("trading"), "items": plan_items(plan, locale)},
     ]
     if held is not None and own:
         sections.append({"title": t("withdraw"), "items": [
@@ -997,65 +1030,47 @@ def panel_view(locale: str) -> dict:
              "primary": True},
             _text(t("withdraw_help"), "muted"),
         ]})
-        sections.append({"title": t("move"), "items": [
-            {"type": "input", "id": "move_amount", "label": t("amount"), "kind": "number"},
-            {"type": "button", "action": "to_perps", "label": t("to_perps"), "inputs": ["move_amount"]},
-            {"type": "button", "action": "to_spot", "label": t("to_spot"), "inputs": ["move_amount"]},
-            _text(t("move_help"), "muted"),
-        ]})
-    return {"title": t("title"), "sections": sections}
+    panel = {"title": t("title"), "sections": sections}
+    if address:
+        warning = before_delete(wallet_held, testnet, locale)
+        if warning:
+            panel["before_delete"] = warning
+    return panel
 
 
 def panel_act(action: str, inputs: dict, locale: str) -> tuple[int, dict]:
-    """One panel button: (HTTP status, answer). Moving funds is only asked
-    for here; it happens once the owner approves it in ClawUp."""
+    """One panel button: (HTTP status, answer). A withdrawal is only asked
+    for here; it happens once the owner approves it in Zacto. It is made on
+    the network the panel shows, the one the mandates trade on."""
     t = lambda key, **v: tr(locale, key, **v)  # noqa: E731
-    if action == "save":
-        trade = inputs.get("trade") is True
-        raw = str(inputs.get("order_usd") or "").strip()
-        try:
-            usd = float(raw) if raw else 0.0
-        except ValueError:
-            usd = -1.0
-        if not (usd == 0 or MIN_ORDER_USD <= usd <= MAX_ORDER_USD):  # also NaN
-            return 400, {"message": t("bad_size")}
-        if trade and usd <= 0:
-            return 400, {"message": t("need_size")}
-        shorts = inputs.get("shorts") is True
-        save_trade_settings(trade, usd, shorts)
-        _log(f"panel: trading {'on' if trade else 'off'}, order size ${usd:g}, shorts {'on' if shorts else 'off'}")
-        return 200, {"message": t("saved"), "tone": "ok"}
-    if action not in ("withdraw", "to_perps", "to_spot"):
+    if action != "withdraw":
         return 400, {"message": t("unknown")}
 
-    amount = hl_trade.usdc(str(inputs.get("move_amount" if action != "withdraw" else "amount") or ""))
+    amount = hl_trade.usdc(str(inputs.get("amount") or ""))
     if amount is None:
         return 400, {"message": t("bad_amount")}
     to = str(inputs.get("to") or "").strip()
-    if action == "withdraw" and not ADDRESS_RE.fullmatch(to):
+    if not ADDRESS_RE.fullmatch(to):
         return 400, {"message": t("bad_to")}
+    testnet = hl_trade.mandate_plan()["testnet"]
     try:
         address = hl_trade.wallet_address()
         if hl_trade.trading_account().lower() != address.lower():
             return 409, {"message": t("not_own")}
-        if action == "withdraw" and to.lower() == address.lower():
+        if to.lower() == address.lower():
             return 400, {"message": t("self_to")}
-        held = hl_trade.holdings(address)
-        available = held["spot_usdc"] if action == "to_perps" else held["withdrawable"]
-        if hl_trade.micro(amount) > available:
-            return 400, {"message": t("over", amount=hl_trade.shown(available))}
+        held = hl_trade.holdings(address, testnet=testnet)
+        if hl_trade.micro(amount) > held["withdrawable"]:
+            return 400, {"message": t("over", amount=hl_trade.shown(held["withdrawable"]))}
         now = int(time.time() * 1000)
-        if action == "withdraw":
-            values = {"amount": amount, "to": to.lower()}
-            signed, typed = hl_trade.usd_send(to, amount, now)
-        else:
-            values = {"amount": amount}
-            signed, typed = hl_trade.usd_class_transfer(amount, action == "to_perps", now)
-        approval_id = hl_trade.ask_approval(typed, tr(locale, f"summary_{action}", **values))
+        kind = "withdraw_testnet" if testnet else "withdraw"
+        values = {"amount": amount, "to": to.lower()}
+        signed, typed = hl_trade.usd_send(to, amount, now, testnet=testnet)
+        approval_id = hl_trade.ask_approval(typed, tr(locale, f"summary_{kind}", **values))
     except hl_trade.Refused as exc:
         return 502, {"message": t("failed", reason=str(exc)[:300])}
-    TRANSFERS.start(action, values, approval_id, signed, now)
-    _log(f"panel: {action} {amount} USDC asked for approval {approval_id}")
+    TRANSFERS.start(kind, values, approval_id, signed, now)
+    _log(f"panel: {kind} {amount} USDC asked for approval {approval_id}")
     return 200, {"approval": approval_id, "message": t("approve_it")}
 
 
@@ -1280,7 +1295,7 @@ def _handle_chat(handler: BaseHTTPRequestHandler, body: bytes, from_channel: boo
                 content = (
                     f"Started {run.ticker} {run.date} analysis. "
                     "This usually takes 10-40 minutes — send any message (e.g. 'progress') "
-                    "later to check on it."
+                    "later to check on it." + _trade_note(run)
                 )
             else:
                 content = run.status_text()
@@ -1299,6 +1314,7 @@ def _handle_chat(handler: BaseHTTPRequestHandler, body: bytes, from_channel: boo
             + ("I'll send the result here when it is done."
                if from_channel else
                "I'll report progress as it runs, and you can ask 'progress' anytime.")
+            + _trade_note(run)
         )
         if not _sse_chunk(handler, {"role": "assistant", "content": intro + "\n"}, None):
             return  # client gone; run continues in background
