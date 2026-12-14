@@ -188,7 +188,7 @@ docker build -t ta:test -f tradingagents/Dockerfile tradingagents
 TA_IMAGE=ta:test python3 -m unittest -v tradingagents/tests/test_image.py
 # the tests that need the Hyperliquid SDK, with the image's:
 docker run --rm -v "$PWD/tradingagents:/w:ro" -w /w --entrypoint /opt/hl/bin/python ta:test \
-  -m unittest -v tests.test_hl_trade.SignsForTheSdk tests.test_panel.AsTheSdkSigns
+  -m unittest -v tests.test_hl_trade.SignsForTheSdk
 ```
 
 The image test runs the real shim and gateway against a stand-in Telegram Bot API and a
