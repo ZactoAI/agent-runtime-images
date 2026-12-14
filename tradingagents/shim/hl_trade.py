@@ -17,9 +17,9 @@ gateway token). For an L1 action Hyperliquid has only a hash signed, so the
 request carries the action itself; Zacto checks that it hashes to what is
 signed. A user-signed action (a transfer, a setting) is typed data with its
 fields in it. Zacto asks every bound mandate and signs only if all of them
-allow it; then the SDK posts it to /exchange. What the mandates refuse can
-still be sent by the owner's approval, one exact request at a time, from the
-agent's panel (withdrawals: `usd_send`, `spot_send`, `ask_approval`).
+allow it; then the SDK posts it to /exchange. What the mandates refuse is
+not signed: money leaves the wallet only as a mandate allows (a token
+transfer, say), on the owner's instruction in chat.
 
 Runs in its own venv with the SDK (/opt/hl); the shim calls
 `python hl_trade.py <command> ...` and reads JSON lines from stdout. The
@@ -208,14 +208,8 @@ def mandate_plan() -> dict:
 
 
 # ---------------------------------------------------------------------------
-# The wallet's funds, and moving them by its owner's approval (the panel)
+# The wallet's funds (the panel)
 # ---------------------------------------------------------------------------
-
-# The chain a user-signed action is signed under, as the SDK signs it; the
-# action names it again in `signatureChainId`.
-SIGNATURE_CHAIN_ID = "0x66eee"
-USDC_RE = re.compile(r"\d{1,12}(?:\.\d{1,6})?")
-
 
 def hyperliquid(path: str, body: dict, timeout: float = 15, testnet: bool = False):
     """POST to Hyperliquid's API (`/info` or `/exchange`) on mainnet or
@@ -232,19 +226,6 @@ def hyperliquid(path: str, body: dict, timeout: float = 15, testnet: bool = Fals
         raise Refused(f"Hyperliquid answered {e.code}: {detail}" if detail else f"Hyperliquid answered {e.code}") from None
     except (urllib.error.URLError, OSError, ValueError) as e:
         raise Refused(f"Hyperliquid is unreachable: {e}") from None
-
-
-def usdc(amount: str) -> str | None:
-    """A USDC amount as Hyperliquid takes it ("12.5", "3"), or None when it is
-    not a positive decimal of at most 6 places."""
-    amount = (amount or "").strip()
-    if not USDC_RE.fullmatch(amount):
-        return None
-    whole, _, frac = amount.partition(".")
-    whole, frac = whole.lstrip("0") or "0", frac.rstrip("0")
-    if whole == "0" and not frac:
-        return None
-    return f"{whole}.{frac}" if frac else whole
 
 
 def micro(amount) -> int:
@@ -302,108 +283,6 @@ def holdings(address: str, testnet: bool = False) -> dict:
         "positions": positions,
         "spot": other,
     }
-
-
-def user_signed(primary_type: str, fields: list, action: dict) -> dict:
-    """The EIP-712 typed data of a user-signed action, as the SDK builds it
-    (hyperliquid.utils.signing.user_signed_payload)."""
-    return {
-        "domain": {
-            "name": "HyperliquidSignTransaction",
-            "version": "1",
-            "chainId": int(SIGNATURE_CHAIN_ID, 16),
-            "verifyingContract": "0x0000000000000000000000000000000000000000",
-        },
-        "types": {
-            primary_type: fields,
-            "EIP712Domain": [
-                {"name": "name", "type": "string"},
-                {"name": "version", "type": "string"},
-                {"name": "chainId", "type": "uint256"},
-                {"name": "verifyingContract", "type": "address"},
-            ],
-        },
-        "primaryType": primary_type,
-        "message": {f["name"]: action[f["name"]] for f in fields},
-    }
-
-
-def usd_send(destination: str, amount: str, time_ms: int, testnet: bool = False) -> tuple[dict, dict]:
-    """(action, typed data) sending `amount` USDC from the wallet's perps to
-    `destination` on Hyperliquid, mainnet or testnet (the SDK's
-    usd_transfer)."""
-    action = {
-        "type": "usdSend", "signatureChainId": SIGNATURE_CHAIN_ID, "hyperliquidChain": "Testnet" if testnet else "Mainnet",
-        "destination": destination.lower(), "amount": amount, "time": time_ms,
-    }
-    return action, user_signed("HyperliquidTransaction:UsdSend", [
-        {"name": "hyperliquidChain", "type": "string"},
-        {"name": "destination", "type": "string"},
-        {"name": "amount", "type": "string"},
-        {"name": "time", "type": "uint64"},
-    ], action)
-
-
-def usdc_token(testnet: bool = False) -> str:
-    """USDC as spotSend names it ("USDC:<tokenId>"), from the network's spot
-    metadata: mainnet and testnet give it different ids."""
-    meta = hyperliquid("/info", {"type": "spotMeta"}, testnet=testnet)
-    tokens = meta.get("tokens") if isinstance(meta, dict) else None
-    for token in tokens or []:
-        if isinstance(token, dict) and token.get("name") == "USDC" and token.get("tokenId"):
-            return f"USDC:{token['tokenId']}"
-    raise Refused("Hyperliquid's spot metadata names no USDC")
-
-
-def spot_send(destination: str, token: str, amount: str, time_ms: int, testnet: bool = False) -> tuple[dict, dict]:
-    """(action, typed data) sending `amount` of spot `token` from the wallet
-    to `destination` on Hyperliquid, mainnet or testnet (the SDK's
-    spot_transfer)."""
-    action = {
-        "type": "spotSend", "signatureChainId": SIGNATURE_CHAIN_ID, "hyperliquidChain": "Testnet" if testnet else "Mainnet",
-        "destination": destination.lower(), "token": token, "amount": amount, "time": time_ms,
-    }
-    return action, user_signed("HyperliquidTransaction:SpotSend", [
-        {"name": "hyperliquidChain", "type": "string"},
-        {"name": "destination", "type": "string"},
-        {"name": "token", "type": "string"},
-        {"name": "amount", "type": "string"},
-        {"name": "time", "type": "uint64"},
-    ], action)
-
-
-def post_signed(action: dict, nonce: int, signature: str) -> None:
-    """Posts a signed user action to `/exchange` of the network it names
-    (`hyperliquidChain`); Refused with Hyperliquid's reason unless it
-    answers ok."""
-    answer = hyperliquid("/exchange", {
-        "action": action, "nonce": nonce, "signature": split_signature(signature), "vaultAddress": None,
-    }, testnet=action.get("hyperliquidChain") == "Testnet")
-    if not isinstance(answer, dict) or answer.get("status") != "ok":
-        reason = answer.get("response") if isinstance(answer, dict) else answer
-        raise Refused(f"Hyperliquid refused it: {reason}"[:300])
-
-
-def ask_approval(typed_data: dict, summary: str) -> str:
-    """Asks the agent's owner, through Zacto, to approve signing
-    `typed_data`; the approval's id. The console shows the owner Zacto's
-    record of it, not this agent's words alone."""
-    answer = zacto("POST", "/api/v1/runtime/wallet/approvals", {"typed_data": typed_data, "summary": summary})
-    approval_id = answer.get("id")
-    if not isinstance(approval_id, str) or not re.fullmatch(r"[0-9a-f]{32}", approval_id):
-        raise Refused("Zacto answered without an approval")
-    return approval_id
-
-
-def approval(approval_id: str) -> dict:
-    """{status: pending | approved | declined, signature?, expires_at}, or
-    {status: expired} once Zacto no longer has it."""
-    try:
-        return zacto("GET", f"/api/v1/runtime/wallet/approvals/{approval_id}")
-    except Refused as e:
-        if e.code == "APPROVAL_NOT_FOUND":
-            return {"status": "expired"}
-        raise
 
 
 def account_context(account: str, testnet: bool = False, coins: list[str] | None = None) -> dict:

@@ -14,7 +14,7 @@ Upstream publishes no registry image, so it is built here:
 # from a clone of this repo):
 docker build \
   --build-arg TA_VERSION=v0.7.1 \
-  -t clawup/tradingagents:0.7.1-shim13 \
+  -t clawup/tradingagents:0.7.1-shim14 \
   -f Dockerfile .
 
 # GHCR publish: merge to main or dispatch publish-runtime-image (see repo workflow)
@@ -110,8 +110,7 @@ its gateway token), worked out by `trading_plan` in `shim/hl_trade.py`:
 - **The mandates in force** (not revoked), shown to the model with their summaries and state.
 - **Network**: Hyperliquid testnet (`api.hyperliquid-testnet.xyz`) when the mandates that list
   venues list only the testnet host; mainnet (`api.hyperliquid.xyz`) otherwise. The SDK signs
-  for the network its base URL names, so the plan, the balances and a withdrawal are all on
-  that network.
+  for the network its base URL names, so the plan and the balances are on that network.
 - **Largest order**, shown on the panel: the smallest per-order limit (`max_order_cents`) of
   the `trade-limit` mandates.
 - When the mandates cannot be read (Zacto unreachable, an error answer, an answer that is not
@@ -129,8 +128,10 @@ dollars (`BTC-USD`); a ticker may sit right against Chinese text (`如何交易B
 No key is in the image. Zacto keeps a server wallet for each agent (opened by Zacto on the
 agent's first `GET /api/v1/runtime/wallet`), and signs for it only what every mandate bound to
 it allows. Zacto holds no logic of any app's: the agent's panel is the one place for its
-balances, funding (the owner sends USDC to the address on Hyperliquid; it lands in perps) and
-withdrawals.
+balances and funding (the owner sends USDC to the address on Hyperliquid; it lands in perps).
+Money leaves the wallet only through the agent, as a mandate allows: the owner asks in chat
+(`trade send 5 USDC to 0x…`), the model plans the transfer, and Zacto signs it only if every
+bound mandate allows it (a `token-transfer` mandate naming the recipient, say).
 
 The SDK signs with a local key, so it is given a remote signer (`RemoteSigner` in
 `shim/hl_trade.py`), and the SDK's two signing functions are pointed at it while a plan runs:
@@ -145,8 +146,7 @@ user-signed one (transfers, moves between spot and perps, settings). Each signat
    asks no mandate itself, so an action counts once;
 2. **posted** to `/exchange` of the network's API by the SDK.
 
-What the mandates refuse is not signed, and the reply says so. Withdrawals can still go by the
-owner's approval, from the panel. `wallet` (or `钱包`) in chat shows the agent's wallet and its
+What the mandates refuse is not signed, and the reply says so. `wallet` (or `钱包`) in chat shows the agent's wallet and its
 mandates.
 
 ## The owner's panel
@@ -158,37 +158,27 @@ analysis, and answered while an analysis runs, even when Zacto or Hyperliquid ca
 A `panel` with messages, or streamed, is refused (400). Chat apps cannot send one. It uses only
 the console's item types (`text`, `value`, `copy`, `input`, `toggle`, `button`).
 
-- **Reading** (`"panel": {"locale": "zh" | "en" | "es"}`), in three sections:
+- **Reading** (`"panel": {"locale": "zh" | "en" | "es"}`), in two sections, both read only:
   - **Wallet** (named "Hyperliquid testnet" when the mandates trade there): the address to
     fund (copy); its USDC in perps, and what is withdrawable when that differs; spot USDC only
     when there is some, noting that the agent can move funds between spot and perps; its
-    positions and other spot coins; how to fund it; and how the latest withdrawal went.
-  - **Trading**, read only: that the agent's model plans what to do after each analysis and on
+    positions and other spot coins; and how to fund it.
+  - **Trading**: that the agent's model plans what to do after each analysis and on
     the owner's instructions (and on which network), the largest order and the mandate it
     comes from when a `trade-limit` mandate is bound, and that Zacto checks each step against
     every bound mandate; or that no mandate is bound, so it does nothing; or that the mandates
     cannot be read.
-  - **Withdraw**, when the wallet trades for its own account.
 - **`before_delete`**: a top-level string in the reading answer, set while the agent's own
   wallet still holds anything on the network the panel shows: USDC worth at least $0.01 (perps
   account value or spot USDC), an open position, or any other spot balance. It says what is
-  there and to withdraw it first, since a deleted agent can't send it back. When the holdings
+  there and to have the agent send it out first, in chat under a mandate that allows the
+  transfer, since a deleted agent can't send it back. When the holdings
   can't be read, it says the wallet could not be checked. It is left out when the wallet is
   empty, or its address can't be read. The console reads it before deleting the agent and
   stops the delete while it is set.
-- **Acting** (`"panel": {"action", "inputs", "locale"}`): `withdraw` (`amount`, `to`) is the only
-  action; any other is refused (400).
-
-Funds move only by the owner's approval. For `withdraw` (on the network the panel shows: a
-`usdSend` from perps when they cover the amount, else a `spotSend` of spot USDC, whose token id
-comes from the network's `spotMeta`), the shim checks the amount against that balance, builds the EIP-712 typed data
-the SDK would sign, and asks Zacto for the owner's approval
-(`POST /api/v1/runtime/wallet/approvals`, with a one-line summary). It answers the action with
-`{"approval": "<id>"}`, and the console shows the owner Zacto's record of it. A thread polls
-the approval (`GET /api/v1/runtime/wallet/approvals/<id>`, every 2 s), and once it is approved
-posts the signed action to Hyperliquid, on the network the action names, once; declined or
-expired, nothing is sent. When the agent trades for another account (`TA_HL_ACCOUNT`), the
-panel shows that account's funds and moves none of them.
+- **Acting** (`"panel": {"action", "inputs", "locale"}`): the panel has no action, so every
+  one is refused (400). It moves no funds. When the agent trades for another account
+  (`TA_HL_ACCOUNT`), the panel shows that account's funds.
 
 ## Tests
 
@@ -219,7 +209,7 @@ docker run -d --name ta-e2e \
   -e OPENCLAW_STATE_DIR=/home/appuser/.tradingagents \
   -e OPENCLAW_GATEWAY_TOKEN=e2e-token -e MOCK_KEY=mock-key \
   -p 127.0.0.1:18788:18789 \
-  clawup/tradingagents:0.7.1-shim13 \
+  clawup/tradingagents:0.7.1-shim14 \
   sh -lc "TA_MODE='compatible' TA_LLM_PROVIDER='' TA_QUICK_MODEL='mock-model' \
 TA_DEEP_MODEL='mock-model' TA_BACKEND_URL='http://host.docker.internal:9999/v1' \
 TA_API_KEY_ENV='MOCK_KEY' TA_API_KEY_RAW=\"\${MOCK_KEY:-}\" \

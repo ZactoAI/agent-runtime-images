@@ -5,7 +5,7 @@
 # the Zacto gateway shim (shim/ta_shim.py) baked in.
 #
 #   docker build --build-arg TA_VERSION=v0.7.1 \
-#     -t clawup/tradingagents:0.7.1-shim13 -f Dockerfile .
+#     -t clawup/tradingagents:0.7.1-shim14 -f Dockerfile .
 #   (build context = this directory; Zacto's `make build-runtime-tradingagents`
 #    clones this repo and does exactly this — see the repo README for the tag
 #    convention shared with Zacto's backend/bot_runtimes.json catalog)

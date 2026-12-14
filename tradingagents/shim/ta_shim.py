@@ -9,9 +9,8 @@ Adapts Zacto's runtime gateway contract to the TradingAgents CLI:
   * GET  /v1/ta/status           -> machine-readable run status (same auth)
   * a chat request with a `panel` object and no messages is the owner's
     panel in the Zacto console (Zacto's design/agent-panel.md): the wallet
-    on Hyperliquid, what the agent does there under its mandates, and withdrawing
-    by the owner's approval. It is answered with panel JSON, also while an
-    analysis runs.
+    on Hyperliquid and what the agent does there under its mandates, read
+    only. It is answered with panel JSON, also while an analysis runs.
 
 Design rules:
 
@@ -321,7 +320,8 @@ HELP_TEXT = (
     "to run it again, name an explicit date or say 're-run'.\n"
     "With mandates bound, the agent acts on Hyperliquid after an analysis, as its model plans and "
     "the mandates allow; or tell it what to do: 'trade short 0.01 BTC at 3x with a stop at 100000' "
-    "('trade status' shows how it went). 'wallet' shows this agent's wallet and its mandates."
+    "or 'trade send 5 USDC to 0x…' to take money out ('trade status' shows how it went). "
+    "'wallet' shows this agent's wallet and its mandates."
 )
 
 
@@ -887,9 +887,9 @@ PANEL_TEXT = {
     "held_position": ("{coins} 的持仓", "an open {coins} position", "una posición abierta en {coins}"),
     "held_positions": ("{coins} 的持仓", "open {coins} positions", "posiciones abiertas en {coins}"),
     "before_delete": (
-        "这个 Agent 的钱包{where}还有 {what}。请先在这里提取：Agent 删除后，这些资金就无法再转回。",
-        "This agent's wallet still holds {what} {where}. Withdraw it here first: once the agent is deleted, it can't send it back.",
-        "La billetera de este agente aún tiene {what} {where}. Retíralo aquí primero: una vez eliminado el agente, no podrá devolverlo.",
+        "这个 Agent 的钱包{where}还有 {what}。请先在聊天里让 Agent 转出（例如“交易 把 5 USDC 转到 0x…”，需要有允许这笔转账的授权）：Agent 删除后，这些资金就无法再转回。",
+        "This agent's wallet still holds {what} {where}. Have the agent send it out first, in chat (say \"trade send 5 USDC to 0x…\", under a mandate that allows the transfer): once the agent is deleted, it can't send it back.",
+        "La billetera de este agente aún tiene {what} {where}. Pide primero al agente en el chat que lo envíe (di \"operar envía 5 USDC a 0x…\", con un mandato que permita la transferencia): una vez eliminado el agente, no podrá devolverlo.",
     ),
     "before_delete_unknown": (
         "无法确认这个 Agent 的钱包{where}是否还有资金。删除 Agent 前请先确认。",
@@ -951,65 +951,9 @@ PANEL_TEXT = {
         "The agent's mandates cannot be read from Zacto, so it does nothing: {reason}",
         "No se pueden leer los mandatos del agente en Zacto, así que no hace nada: {reason}",
     ),
-    "withdraw": ("提取", "Withdraw", "Retirar"),
-    "amount": ("金额（USDC）", "Amount (USDC)", "Monto (USDC)"),
-    "up_to": ("最多 {amount}", "Up to {amount}", "Hasta {amount}"),
-    "to": ("转到", "To", "A"),
-    "to_help": (
-        "你自己在 Hyperliquid 上的地址，比如你的 MetaMask 地址。",
-        "Your own address on Hyperliquid, such as your MetaMask address.",
-        "Tu propia dirección en Hyperliquid, como la de MetaMask.",
-    ),
-    "withdraw_help": (
-        "在 Hyperliquid 上转出：合约账户够就从合约账户转，否则从现货账户转。不经过任何链，也不需要 gas。每次提取都要你在 Zacto 里批准，Agent 自己无法转出资金。Hyperliquid 可能对一个账户的第一笔转出一次性收取 1 USDC。",
-        "Sent on Hyperliquid, from perps when they cover it, else from spot: no chain and no gas. You approve each withdrawal in Zacto; the agent cannot move funds on its own. Hyperliquid may charge 1 USDC, once, on an account's first transfer out.",
-        "Se envía en Hyperliquid, desde perpetuos si alcanzan, si no desde spot: sin cadena ni gas. Apruebas cada retiro en Zacto; el agente no puede mover fondos por su cuenta. Hyperliquid puede cobrar 1 USDC, una vez, en la primera transferencia de salida de una cuenta.",
-    ),
-    "bad_amount": (
-        "请输入大于 0、最多 6 位小数的金额。",
-        "Enter an amount above 0, with at most 6 decimals.",
-        "Ingresa un monto mayor que 0, con hasta 6 decimales.",
-    ),
-    "bad_to": ("请输入一个 0x 开头的地址。", "Enter an address starting with 0x.", "Ingresa una dirección que empiece con 0x."),
-    "self_to": ("这是 Agent 自己的地址。", "That is the agent's own address.", "Esa es la dirección del propio agente."),
-    "over": ("最多可以转 {amount} USDC。", "At most {amount} USDC can be moved.", "Se pueden mover como máximo {amount} USDC."),
-    "not_own": (
-        "这个 Agent 替别的账户交易，不能从这里转移资金。",
-        "This agent trades for another account, so funds are not moved from here.",
-        "Este agente opera para otra cuenta, así que los fondos no se mueven desde aquí.",
-    ),
-    "approve_it": ("请在下面核对并批准。", "Check it below, and approve it.", "Revísalo abajo y apruébalo."),
     "unknown": ("没有这个操作。", "There is no such action.", "No existe esa acción."),
     "failed": ("没有完成：{reason}", "That did not go through: {reason}", "No se completó: {reason}"),
-    "summary_withdraw": (
-        "从 Agent 的 Hyperliquid 合约账户转出 {amount} USDC 到 {to}。",
-        "Send {amount} USDC from the agent's perps on Hyperliquid to {to}.",
-        "Enviar {amount} USDC de los perpetuos del agente en Hyperliquid a {to}.",
-    ),
-    "summary_withdraw_testnet": (
-        "从 Agent 在 Hyperliquid 测试网的合约账户转出 {amount} USDC 到 {to}。",
-        "Send {amount} USDC from the agent's perps on Hyperliquid testnet to {to}.",
-        "Enviar {amount} USDC de los perpetuos del agente en la testnet de Hyperliquid a {to}.",
-    ),
-    "summary_withdraw_spot": (
-        "从 Agent 的 Hyperliquid 现货账户转出 {amount} USDC 到 {to}。",
-        "Send {amount} USDC from the agent's spot balance on Hyperliquid to {to}.",
-        "Enviar {amount} USDC del saldo spot del agente en Hyperliquid a {to}.",
-    ),
-    "summary_withdraw_spot_testnet": (
-        "从 Agent 在 Hyperliquid 测试网的现货账户转出 {amount} USDC 到 {to}。",
-        "Send {amount} USDC from the agent's spot balance on Hyperliquid testnet to {to}.",
-        "Enviar {amount} USDC del saldo spot del agente en la testnet de Hyperliquid a {to}.",
-    ),
-    "status_pending": ("等待你批准：{what}", "Waiting for your approval: {what}", "Esperando tu aprobación: {what}"),
-    "status_sent": ("已完成：{what}", "Done: {what}", "Hecho: {what}"),
-    "status_declined": ("已拒绝，没有转出：{what}", "Declined, nothing moved: {what}", "Rechazado, no se movió nada: {what}"),
-    "status_expired": ("已过期，没有转出：{what}", "Expired, nothing moved: {what}", "Expiró, no se movió nada: {what}"),
-    "status_failed": ("没有成功：{what}（{reason}）", "Did not go through: {what} ({reason})", "No se completó: {what} ({reason})"),
 }
-ADDRESS_RE = re.compile(r"0x[0-9a-fA-F]{40}")
-APPROVAL_POLL_SECONDS = 2.0
-APPROVAL_WATCH_SECONDS = 15 * 60  # past Zacto's 10-minute expiry
 
 
 def tr(locale: str, key: str, **values) -> str:
@@ -1033,69 +977,6 @@ def plan_items(plan: dict, locale: str) -> list[dict]:
                       "help": t("order_help")})
     items.append(_text(t("checks"), "muted"))
     return items
-
-
-class Transfers:
-    """Funds moved by the owner's approval. Each is asked once; a thread
-    waits for the decision and posts the signed action to Hyperliquid. Only
-    the latest is shown on the panel."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._stopping = threading.Event()
-        self.latest: dict | None = None
-
-    def stop(self) -> None:
-        """Stops waiting for decisions (tests; the shim's exit ends them anyway)."""
-        self._stopping.set()
-
-    def start(self, kind: str, values: dict, approval_id: str, action: dict, nonce: int) -> None:
-        transfer = {"kind": kind, "values": values, "approval": approval_id, "status": "pending", "reason": ""}
-        with self._lock:
-            self.latest = transfer
-        threading.Thread(target=self._watch, args=(transfer, action, nonce), daemon=True).start()
-
-    def _finish(self, transfer: dict, status: str, reason: str = "") -> None:
-        with self._lock:
-            transfer["status"], transfer["reason"] = status, reason
-        _log(f"transfer {transfer['kind']} (approval {transfer['approval']}): {status} {reason}".rstrip())
-
-    def _watch(self, transfer: dict, action: dict, nonce: int) -> None:
-        deadline = time.time() + APPROVAL_WATCH_SECONDS
-        while time.time() < deadline:
-            if self._stopping.wait(APPROVAL_POLL_SECONDS):
-                return
-            try:
-                decided = hl_trade.approval(transfer["approval"])
-            except hl_trade.Refused as exc:
-                _log(f"approval {transfer['approval']} unreadable for now: {exc}")
-                continue
-            status = decided.get("status")
-            if status == "pending":
-                continue
-            if status == "approved" and isinstance(decided.get("signature"), str):
-                try:
-                    hl_trade.post_signed(action, nonce, decided["signature"])
-                except (hl_trade.Refused, ValueError) as exc:
-                    self._finish(transfer, "failed", str(exc))
-                    return
-                self._finish(transfer, "sent")
-                return
-            self._finish(transfer, "declined" if status == "declined" else "expired")
-            return
-        self._finish(transfer, "expired")
-
-    def shown(self, locale: str) -> dict | None:
-        with self._lock:
-            t = dict(self.latest) if self.latest else None
-        if t is None:
-            return None
-        what = tr(locale, f"summary_{t['kind']}", **t["values"])
-        tone = {"pending": "warning", "sent": "ok", "failed": "error"}.get(t["status"], "muted")
-        return {"type": "text", "tone": tone, "text": tr(locale, f"status_{t['status']}", what=what, reason=t["reason"])}
-
-
-TRANSFERS = Transfers()
 
 
 def _text(text: str, tone: str = "normal") -> dict:
@@ -1130,9 +1011,9 @@ def before_delete(held: dict | None, testnet: bool, locale: str) -> str | None:
 
 
 def panel_view(locale: str) -> dict:
-    """The panel: the wallet's funds on Hyperliquid (on the network its
-    mandates trade on), what the mandates make the agent trade (read only),
-    and withdrawing, when the wallet trades for its own account."""
+    """The panel, read only: the wallet's funds on Hyperliquid (on the
+    network its mandates trade on) and what the mandates let the agent do.
+    Funds leave the wallet only through the agent, as a mandate allows."""
     t = lambda key, **v: tr(locale, key, **v)  # noqa: E731
     plan = hl_trade.mandate_plan()
     testnet = plan["testnet"]
@@ -1178,24 +1059,11 @@ def panel_view(locale: str) -> dict:
                            "value": " · ".join(f"{c} {s}" for c, s in held["spot"])[:200]})
     if address and own:
         wallet.append(_text(t("fund_testnet" if testnet else "fund"), "muted"))
-    latest = TRANSFERS.shown(locale)
-    if latest:
-        wallet.append(latest)
 
     sections = [
         {"title": t("wallet_testnet" if testnet else "wallet"), "items": wallet},
         {"title": t("trading"), "items": plan_items(plan, locale)},
     ]
-    if held is not None and own:
-        sections.append({"title": t("withdraw"), "items": [
-            {"type": "input", "id": "amount", "label": t("amount"), "kind": "number",
-             "placeholder": t("up_to", amount=hl_trade.shown(withdrawable(held)))},
-            {"type": "input", "id": "to", "label": t("to"), "kind": "address", "placeholder": "0x…",
-             "help": t("to_help")},
-            {"type": "button", "action": "withdraw", "label": t("withdraw"), "inputs": ["amount", "to"],
-             "primary": True},
-            _text(t("withdraw_help"), "muted"),
-        ]})
     panel = {"title": t("title"), "sections": sections}
     if address:
         warning = before_delete(wallet_held, testnet, locale)
@@ -1204,57 +1072,10 @@ def panel_view(locale: str) -> dict:
     return panel
 
 
-def withdrawable(held: dict) -> int:
-    """The most one withdrawal can send, in millionths of USDC: it comes from
-    perps (what is not margin) or from spot, whichever holds more."""
-    return max(held["withdrawable"], held["spot_usdc"])
-
-
 def panel_act(action: str, inputs: dict, locale: str) -> tuple[int, dict]:
-    """One panel button: (HTTP status, answer). A withdrawal is only asked
-    for here; it happens once the owner approves it in Zacto. It is made on
-    the network the panel shows, the one the mandates trade on."""
-    t = lambda key, **v: tr(locale, key, **v)  # noqa: E731
-    if action != "withdraw":
-        return 400, {"message": t("unknown")}
-
-    amount = hl_trade.usdc(str(inputs.get("amount") or ""))
-    if amount is None:
-        return 400, {"message": t("bad_amount")}
-    to = str(inputs.get("to") or "").strip()
-    if not ADDRESS_RE.fullmatch(to):
-        return 400, {"message": t("bad_to")}
-    testnet = hl_trade.mandate_plan()["testnet"]
-    try:
-        address = hl_trade.wallet_address()
-        if hl_trade.trading_account().lower() != address.lower():
-            return 409, {"message": t("not_own")}
-        if to.lower() == address.lower():
-            return 400, {"message": t("self_to")}
-        held = hl_trade.holdings(address, testnet=testnet)
-        wanted = hl_trade.micro(amount)
-        # From perps when they cover it, else from spot: one balance, one
-        # approval. Hyperliquid sends either to an address on Hyperliquid.
-        if wanted <= held["withdrawable"]:
-            source = "perps"
-        elif wanted <= held["spot_usdc"]:
-            source = "spot"
-        else:
-            return 400, {"message": t("over", amount=hl_trade.shown(withdrawable(held)))}
-        now = int(time.time() * 1000)
-        kind = ("withdraw" if source == "perps" else "withdraw_spot") + ("_testnet" if testnet else "")
-        values = {"amount": amount, "to": to.lower()}
-        if source == "perps":
-            signed, typed = hl_trade.usd_send(to, amount, now, testnet=testnet)
-        else:
-            token = hl_trade.usdc_token(testnet=testnet)
-            signed, typed = hl_trade.spot_send(to, token, amount, now, testnet=testnet)
-        approval_id = hl_trade.ask_approval(typed, tr(locale, f"summary_{kind}", **values))
-    except hl_trade.Refused as exc:
-        return 502, {"message": t("failed", reason=str(exc)[:300])}
-    TRANSFERS.start(kind, values, approval_id, signed, now)
-    _log(f"panel: {kind} {amount} USDC asked for approval {approval_id}")
-    return 200, {"approval": approval_id, "message": t("approve_it")}
+    """One panel button: (HTTP status, answer). The panel has none: the
+    owner tells the agent in chat what to do, and its mandates decide."""
+    return 400, {"message": tr(locale, "unknown")}
 
 
 def _handle_panel(handler: BaseHTTPRequestHandler, panel: dict) -> None:

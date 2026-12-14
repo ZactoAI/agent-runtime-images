@@ -1,7 +1,7 @@
 """Tests for the owner's panel (a chat request with a `panel` object; Zacto's
-design/agent-panel.md): what it shows, what the mandates make the agent
-trade, and funds moved only by the owner's approval. Stdlib only: a stand-in Zacto and a stand-in
-Hyperliquid on localhost, so nothing reaches the network."""
+design/agent-panel.md): what it shows and what the mandates let the agent
+do, read only: the panel moves no funds. Stdlib only: a stand-in Zacto and a
+stand-in Hyperliquid on localhost, so nothing reaches the network."""
 
 import importlib.util
 import json
@@ -29,10 +29,7 @@ _spec.loader.exec_module(shim)
 FAKE_CLI = Path(__file__).resolve().parent / "fake_tradingagents.py"
 ADDRESS = "0x" + "ab" * 20
 OWNER = "0x" + "Cd" * 20
-SIGNATURE = "0x" + "11" * 64 + "1b"
-APPROVAL = "0123456789abcdef0123456789abcdef"
 NOWHERE = "http://127.0.0.1:9"  # nothing listens
-USDC_ID = "0x" + "6d" * 16
 
 
 def trade_limit(name="hl-trading-test", order=5000, venues=()):
@@ -42,7 +39,7 @@ def trade_limit(name="hl-trading-test", order=5000, venues=()):
 
 
 class StandIns:
-    """Zacto's runtime wallet routes and Hyperliquid's /info and /exchange,
+    """Zacto's runtime wallet routes and Hyperliquid's /info,
     on one localhost server. What the agent sends is recorded; the answers
     are set per test."""
 
@@ -50,16 +47,12 @@ class StandIns:
         self.seen = []
         self.wallet = (200, {"address": ADDRESS})
         self.mandates = (200, {"mandates": []})
-        self.decision = {"status": "pending", "expires_at": int(time.time()) + 600}
         self.perps = {"marginSummary": {"accountValue": "12.5"}, "withdrawable": "10.25",
                       "assetPositions": [{"position": {"coin": "BTC", "szi": "0.001"}},
                                          {"position": {"coin": "ETH", "szi": "0.0"}}]}
         self.spot = {"balances": [{"coin": "USDC", "total": "3.5", "hold": "0.5"},
                                   {"coin": "HYPE", "total": "2.0", "hold": "0"},
                                   {"coin": "PURR", "total": "0.0", "hold": "0"}]}
-        self.spot_meta = {"tokens": [{"name": "HYPE", "tokenId": "0x" + "ab" * 16},
-                                     {"name": "USDC", "tokenId": USDC_ID}], "universe": []}
-        self.exchange = {"status": "ok", "response": {"type": "default"}}
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -80,24 +73,14 @@ class StandIns:
                     self.answer(*outer.wallet)
                 elif self.path == "/api/v1/runtime/mandates":
                     self.answer(*outer.mandates)
-                elif self.path == f"/api/v1/runtime/wallet/approvals/{APPROVAL}":
-                    if outer.decision is None:
-                        self.answer(404, {"error": "APPROVAL_NOT_FOUND", "message": "No such approval"})
-                    else:
-                        self.answer(200, outer.decision)
                 else:
                     self.answer(404, {})
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 outer.seen.append(("POST", self.path, self.headers.get("Authorization"), body))
-                if self.path == "/api/v1/runtime/wallet/approvals":
-                    self.answer(201, {"id": APPROVAL, "expires_at": int(time.time()) + 600})
-                elif self.path == "/info":
-                    self.answer(200, {"clearinghouseState": outer.perps, "spotMeta": outer.spot_meta}.get(
-                        body["type"], outer.spot))
-                elif self.path == "/exchange":
-                    self.answer(200, outer.exchange)
+                if self.path == "/info":
+                    self.answer(200, outer.perps if body["type"] == "clearinghouseState" else outer.spot)
                 else:
                     self.answer(404, {})
 
@@ -119,20 +102,16 @@ class PanelCase(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="ta-panel-test-")
         self.stand = StandIns()
         self.old = (t.CLAWUP_API_URL, t.BASE_URL, t.TESTNET_URL, t.ACCOUNT, os.environ.get("OPENCLAW_GATEWAY_TOKEN"),
-                    shim.DATA_ROOT, shim.APPROVAL_POLL_SECONDS, shim.TRANSFERS)
+                    shim.DATA_ROOT)
         t.CLAWUP_API_URL = t.BASE_URL = self.stand.url
         t.TESTNET_URL = NOWHERE  # a test that trades on testnet points it at the stand-in
         t.ACCOUNT = ""
         os.environ["OPENCLAW_GATEWAY_TOKEN"] = "gw-token"
         shim.DATA_ROOT = self.tmp
-        shim.APPROVAL_POLL_SECONDS = 0.05
-        shim.TRANSFERS = shim.Transfers()
 
     def tearDown(self):
-        shim.TRANSFERS.stop()
         self.stand.close()
-        (t.CLAWUP_API_URL, t.BASE_URL, t.TESTNET_URL, t.ACCOUNT, token, shim.DATA_ROOT,
-         shim.APPROVAL_POLL_SECONDS, shim.TRANSFERS) = self.old
+        (t.CLAWUP_API_URL, t.BASE_URL, t.TESTNET_URL, t.ACCOUNT, token, shim.DATA_ROOT) = self.old
         if token is None:
             os.environ.pop("OPENCLAW_GATEWAY_TOKEN", None)
         else:
@@ -152,20 +131,13 @@ class PanelCase(unittest.TestCase):
         t.TESTNET_URL, t.BASE_URL = self.stand.url, NOWHERE
         self.stand.mandates = (200, {"mandates": [trade_limit(venues=[t.TESTNET_HOST])]})
 
-    def wait_for(self, status, seconds=5.0):
-        deadline = time.time() + seconds
-        while time.time() < deadline:
-            if shim.TRANSFERS.latest and shim.TRANSFERS.latest["status"] == status:
-                return
-            time.sleep(0.02)
-        self.fail(f"the transfer is {shim.TRANSFERS.latest}, not {status}")
 
 
 class Shows(PanelCase):
     def test_the_wallet_and_its_funds(self):
         panel = shim.panel_view("en")
         self.assertEqual(panel["title"], "Trading")
-        self.assertEqual([s["title"] for s in panel["sections"]], ["Wallet on Hyperliquid", "Trading", "Withdraw"])
+        self.assertEqual([s["title"] for s in panel["sections"]], ["Wallet on Hyperliquid", "Trading"])
         items = self.items(panel)
         self.assertIn({"type": "copy", "label": "Address", "value": ADDRESS}, items)
         self.assertEqual(next(i for i in items if i.get("label") == "Perps")["value"], "12.5 USDC")
@@ -175,8 +147,8 @@ class Shows(PanelCase):
         self.assertEqual(next(i for i in items if i.get("label") == "Positions")["value"], "BTC 0.001")
         self.assertEqual(next(i for i in items if i.get("label") == "Other spot")["value"], "HYPE 2.0")
         self.assertTrue(any("lands in perps" in i.get("text", "") for i in items))
-        # Nothing to set: the only button is the owner's withdrawal.
-        self.assertEqual([i["action"] for i in items if i["type"] == "button"], ["withdraw"])
+        # Read only: nothing to set and no button.
+        self.assertFalse([i for i in items if i["type"] in ("input", "toggle", "button")])
         self.assertEqual([i["type"] for i in self.section(panel, "Trading")], ["text"])  # no trading mandate
         self.assertEqual({i["type"] for i in items} - {"text", "value", "copy", "input", "toggle", "button"}, set())
         # Balances were read for the wallet's own account.
@@ -234,9 +206,6 @@ class Shows(PanelCase):
         # The account's funds are shown; the wallet's own are what a delete would lose.
         self.assertEqual({b["user"] for b in self.stand.posted("/info")}, {OWNER, ADDRESS})
         self.assertIn("before_delete", panel)
-        status, answer = shim.panel_act("withdraw", {"amount": "1", "to": OWNER}, "en")
-        self.assertEqual(status, 409)
-        self.assertEqual(self.stand.posted("/api/v1/runtime/wallet/approvals"), [])
 
 
 class BeforeDelete(PanelCase):
@@ -251,10 +220,12 @@ class BeforeDelete(PanelCase):
     def test_funds_positions_and_coins(self):
         self.assertEqual(shim.panel_view("en")["before_delete"],
                          "This agent's wallet still holds 15.5 USDC, an open BTC position and 2.0 HYPE on Hyperliquid. "
-                         "Withdraw it here first: once the agent is deleted, it can't send it back.")
+                         "Have the agent send it out first, in chat (say \"trade send 5 USDC to 0x…\", under a mandate "
+                         "that allows the transfer): once the agent is deleted, it can't send it back.")
         self.assertEqual(shim.panel_view("zh")["before_delete"],
                          "这个 Agent 的钱包在 Hyperliquid 上还有 15.5 USDC、BTC 的持仓、2.0 HYPE。"
-                         "请先在这里提取：Agent 删除后，这些资金就无法再转回。")
+                         "请先在聊天里让 Agent 转出（例如“交易 把 5 USDC 转到 0x…”，需要有允许这笔转账的授权）："
+                         "Agent 删除后，这些资金就无法再转回。")
         self.assertTrue(shim.panel_view("es")["before_delete"].startswith(
             "La billetera de este agente aún tiene 15.5 USDC, una posición abierta en BTC y 2.0 HYPE en Hyperliquid."))
 
@@ -333,112 +304,17 @@ class Trading(PanelCase):
         self.assertTrue(self.trading("zh")[0]["text"].startswith("读不到这个 Agent 的授权，所以它什么都不做："))
 
 
-class MovesFundsByApproval(PanelCase):
-    def withdraw(self, amount="5.50", to=OWNER):
-        return shim.panel_act("withdraw", {"amount": amount, "to": to}, "en")
+class MovesNoFunds(PanelCase):
+    """The panel has no action: money leaves the wallet only through the
+    agent, as a mandate allows."""
 
-    def test_asks_the_owner_then_sends_what_was_approved(self):
-        status, answer = self.withdraw()
-        self.assertEqual((status, answer["approval"]), (200, APPROVAL))
-        (asked,) = self.stand.posted("/api/v1/runtime/wallet/approvals")
-        typed = asked["typed_data"]
-        self.assertEqual(typed["primaryType"], "HyperliquidTransaction:UsdSend")
-        self.assertEqual(typed["message"]["destination"], OWNER.lower())
-        self.assertEqual(typed["message"]["amount"], "5.5")
-        self.assertEqual(typed["message"]["hyperliquidChain"], "Mainnet")
-        self.assertIn("5.5 USDC", asked["summary"])
-        self.assertIn(OWNER.lower(), asked["summary"])
-        # Nothing is sent while it waits.
-        time.sleep(0.2)
-        self.assertEqual(self.stand.posted("/exchange"), [])
-        texts = [i["text"] for i in self.items(shim.panel_view("en")) if i["type"] == "text"]
-        self.assertTrue(any(x.startswith("Waiting for your approval") for x in texts), texts)
-
-        self.stand.decision = {"status": "approved", "signature": SIGNATURE, "expires_at": 0}
-        self.wait_for("sent")
-        (sent,) = self.stand.posted("/exchange")
-        self.assertEqual(sent["action"]["type"], "usdSend")
-        self.assertEqual({k: sent["action"][k] for k in typed["message"]}, typed["message"])
-        self.assertEqual(sent["nonce"], typed["message"]["time"])
-        self.assertEqual(sent["signature"], t.split_signature(SIGNATURE))
-        texts = [i["text"] for i in self.items(shim.panel_view("en")) if i["type"] == "text"]
-        self.assertTrue(any(x.startswith("Done: Send 5.5 USDC") for x in texts), texts)
-
-    def test_declined_or_expired_sends_nothing(self):
-        self.withdraw()
-        self.stand.decision = {"status": "declined", "expires_at": 0}
-        self.wait_for("declined")
-        self.withdraw()
-        self.stand.decision = None  # Zacto has forgotten it
-        self.wait_for("expired")
-        self.assertEqual(self.stand.posted("/exchange"), [])
-
-    def test_hyperliquids_refusal_is_shown(self):
-        self.stand.exchange = {"status": "err", "response": "Insufficient balance"}
-        self.withdraw()
-        self.stand.decision = {"status": "approved", "signature": SIGNATURE, "expires_at": 0}
-        self.wait_for("failed")
-        self.assertIn("Insufficient balance", shim.TRANSFERS.latest["reason"])
-
-    def test_refused_before_asking(self):
-        for amount, to in (("10.26", OWNER), ("0", OWNER), ("1.1234567", OWNER), ("-1", OWNER),
-                           ("abc", OWNER), ("1", "0x12"), ("1", ""), ("1", ADDRESS.upper().replace("0X", "0x"))):
-            status, answer = self.withdraw(amount, to)
-            self.assertEqual(status, 400, (amount, to))
-            self.assertTrue(answer["message"])
-        self.assertIn("10.25", self.withdraw("11")[1]["message"])
-        self.assertEqual(self.stand.posted("/api/v1/runtime/wallet/approvals"), [])
-        self.assertEqual(shim.panel_act("burn", {}, "en")[0], 400)
-
-    def test_from_spot_when_perps_do_not_cover_it(self):
-        # All of it in spot, as a wallet funded by a spot transfer holds it.
-        self.stand.perps = {"marginSummary": {"accountValue": "0.0"}, "withdrawable": "0.0", "assetPositions": []}
-        self.stand.spot = {"balances": [{"coin": "USDC", "total": "20.0", "hold": "0.0"}]}
-        placeholders = [i.get("placeholder") for i in self.items(shim.panel_view("en")) if i.get("id") == "amount"]
-        self.assertEqual(placeholders, ["Up to 20"])
-        status, answer = self.withdraw("20")
-        self.assertEqual((status, answer["approval"]), (200, APPROVAL))
-        (asked,) = self.stand.posted("/api/v1/runtime/wallet/approvals")
-        typed = asked["typed_data"]
-        self.assertEqual(typed["primaryType"], "HyperliquidTransaction:SpotSend")
-        self.assertEqual(typed["message"]["token"], f"USDC:{USDC_ID}")
-        self.assertEqual(typed["message"]["amount"], "20")
-        self.assertIn("spot balance", asked["summary"])
-        self.stand.decision = {"status": "approved", "signature": SIGNATURE, "expires_at": 0}
-        self.wait_for("sent")
-        (sent,) = self.stand.posted("/exchange")
-        self.assertEqual(sent["action"]["type"], "spotSend")
-        self.assertEqual({k: sent["action"][k] for k in typed["message"]}, typed["message"])
-        # Over both balances: the larger is what can be sent.
-        self.assertIn("20", self.withdraw("20.5")[1]["message"])
-
-    def test_spot_without_usdc_in_the_metadata_asks_nothing(self):
-        self.stand.perps = {"marginSummary": {"accountValue": "0.0"}, "withdrawable": "0.0", "assetPositions": []}
-        self.stand.spot = {"balances": [{"coin": "USDC", "total": "20.0", "hold": "0.0"}]}
-        self.stand.spot_meta = {"tokens": [], "universe": []}
-        status, answer = self.withdraw("5")
-        self.assertEqual(status, 502)
-        self.assertIn("names no USDC", answer["message"])
-        self.assertEqual(self.stand.posted("/api/v1/runtime/wallet/approvals"), [])
-
-    def test_on_testnet(self):
-        self.on_testnet()
-        status, answer = self.withdraw()
-        self.assertEqual(status, 200)
-        (asked,) = self.stand.posted("/api/v1/runtime/wallet/approvals")
-        self.assertEqual(asked["typed_data"]["message"]["hyperliquidChain"], "Testnet")
-        self.assertIn("on Hyperliquid testnet", asked["summary"])
-        self.stand.decision = {"status": "approved", "signature": SIGNATURE, "expires_at": 0}
-        self.wait_for("sent")
-        (sent,) = self.stand.posted("/exchange")  # on testnet: mainnet is nowhere
-        self.assertEqual(sent["action"]["hyperliquidChain"], "Testnet")
+    def test_no_action_asks_or_sends_anything(self):
+        for action, inputs in (("withdraw", {"amount": "1", "to": OWNER}), ("burn", {})):
+            status, answer = shim.panel_act(action, inputs, "en")
+            self.assertEqual((status, answer["message"]), (400, "There is no such action."))
+        self.assertEqual(self.stand.seen, [])
 
     def test_amounts(self):
-        self.assertEqual(t.usdc("005.500"), "5.5")
-        self.assertEqual(t.usdc("7"), "7")
-        self.assertEqual(t.usdc("0.000001"), "0.000001")
-        for bad in ("0", "0.0", "", " ", "1.", ".5", "1e3", "1,5", "-2", "1.0000001"):
-            self.assertIsNone(t.usdc(bad), bad)
         self.assertEqual(t.micro("12.3456789"), 12_345_678)
         self.assertEqual(t.micro("-0.5"), -500_000)
         self.assertEqual(t.micro(None), 0)
@@ -495,8 +371,8 @@ class OverChat(PanelCase):
         self.assertNotIn("choices", panel)
         self.assertEqual(shim.SLOT.get().ticker, "BTC-USD")  # the panel started nothing
         status, answer = self.post({"messages": [], "panel": {"action": "withdraw", "locale": "zh",
-                                                              "inputs": {"amount": "1", "to": "0x12"}}})
-        self.assertEqual((status, answer["message"]), (400, "请输入一个 0x 开头的地址。"))
+                                                              "inputs": {"amount": "1", "to": OWNER}}})
+        self.assertEqual((status, answer["message"]), (400, "没有这个操作。"))
         status, answer = self.post({"messages": [], "panel": {"action": "save", "inputs": {"order_usd": "12"}}})
         self.assertEqual((status, answer["message"]), (400, "There is no such action."))
 
@@ -529,51 +405,6 @@ class OverChat(PanelCase):
             status, _ = self.post(body)
             self.assertEqual(status, 400, body)
         self.assertIsNone(shim.SLOT.get())
-
-
-try:
-    import hyperliquid  # noqa: F401
-    HAVE_SDK = True
-except ImportError:
-    HAVE_SDK = False
-
-
-@unittest.skipUnless(HAVE_SDK, "needs hyperliquid-python-sdk (run with /opt/hl/bin/python)")
-class AsTheSdkSigns(unittest.TestCase):
-    """The typed data asked for approval signs what the SDK's would. The SDK
-    puts the whole action in `message`; EIP-712 signs only the fields its
-    types name, and those are all this shows the owner."""
-
-    def same(self, typed, sdk):
-        from eth_account.messages import encode_typed_data
-        self.assertEqual(typed["domain"], sdk["domain"])
-        self.assertEqual(typed["types"], sdk["types"])
-        self.assertEqual(typed["message"], {k: sdk["message"][k] for k in typed["message"]})
-        self.assertEqual(encode_typed_data(full_message=typed), encode_typed_data(full_message=sdk))
-
-    def test_usd_send(self):
-        from hyperliquid.utils.signing import USD_SEND_SIGN_TYPES, user_signed_payload
-        action, typed = t.usd_send(OWNER, "5.5", 1732000000000)
-        self.same(typed, user_signed_payload("HyperliquidTransaction:UsdSend", USD_SEND_SIGN_TYPES, dict(action)))
-
-    def test_usd_send_on_testnet(self):
-        # As the SDK's usd_transfer builds it on testnet (is_mainnet False).
-        from hyperliquid.utils.signing import USD_SEND_SIGN_TYPES, user_signed_payload
-        action, typed = t.usd_send(OWNER, "5.5", 1732000000000, testnet=True)
-        self.assertEqual(action, {"type": "usdSend", "signatureChainId": "0x66eee", "hyperliquidChain": "Testnet",
-                                  "destination": OWNER.lower(), "amount": "5.5", "time": 1732000000000})
-        self.same(typed, user_signed_payload("HyperliquidTransaction:UsdSend", USD_SEND_SIGN_TYPES, dict(action)))
-
-
-    def test_spot_send(self):
-        # As the SDK's spot_transfer builds it on testnet (is_mainnet False).
-        from hyperliquid.utils.signing import SPOT_TRANSFER_SIGN_TYPES, user_signed_payload
-        action, typed = t.spot_send(OWNER, f"USDC:{USDC_ID}", "20", 1732000000000, testnet=True)
-        self.assertEqual(action, {"type": "spotSend", "signatureChainId": "0x66eee", "hyperliquidChain": "Testnet",
-                                  "destination": OWNER.lower(), "token": f"USDC:{USDC_ID}", "amount": "20",
-                                  "time": 1732000000000})
-        self.same(typed, user_signed_payload("HyperliquidTransaction:SpotSend", SPOT_TRANSFER_SIGN_TYPES,
-                                             dict(action)))
 
 
 if __name__ == "__main__":
