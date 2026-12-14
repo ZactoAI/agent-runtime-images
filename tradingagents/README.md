@@ -152,7 +152,7 @@ the console's item types (`text`, `value`, `copy`, `input`, `toggle`, `button`).
 - **Reading** (`"panel": {"locale": "zh" | "en" | "es"}`), in three sections:
   - **Wallet** (named "Hyperliquid testnet" when the mandates trade there): the address to
     fund (copy); its USDC in perps, and what is withdrawable when that differs; spot USDC only
-    when there is some, noting that the agent trades from perps and does not use it; its
+    when there is some, noting that the agent trades from perps (a withdrawal can send it); its
     positions and other spot coins; how to fund it; and how the latest withdrawal went.
   - **Trading**, read only: what the agent does after its next analysis (the amount and the
     network), the order amount and the mandate it comes from, and that Zacto checks each order
@@ -169,8 +169,9 @@ the console's item types (`text`, `value`, `copy`, `input`, `toggle`, `button`).
 - **Acting** (`"panel": {"action", "inputs", "locale"}`): `withdraw` (`amount`, `to`) is the only
   action; any other is refused (400).
 
-Funds move only by the owner's approval. For `withdraw` (a `usdSend` from perps, on the network
-the panel shows), the shim checks the amount against the balance, builds the EIP-712 typed data
+Funds move only by the owner's approval. For `withdraw` (on the network the panel shows: a
+`usdSend` from perps when they cover the amount, else a `spotSend` of spot USDC, whose token id
+comes from the network's `spotMeta`), the shim checks the amount against that balance, builds the EIP-712 typed data
 the SDK would sign, and asks Zacto for the owner's approval
 (`POST /api/v1/runtime/wallet/approvals`, with a one-line summary). It answers the action with
 `{"approval": "<id>"}`, and the console shows the owner Zacto's record of it. A thread polls
