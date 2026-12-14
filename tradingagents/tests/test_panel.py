@@ -196,12 +196,22 @@ class Settings(PanelCase):
         status, answer = shim.panel_act("save", {"trade": True, "order_usd": "25"}, "en")
         self.assertEqual((status, answer["tone"]), (200, "ok"))
         with open(os.path.join(self.tmp, shim.SETTINGS_FILE)) as fh:
-            self.assertEqual(json.load(fh), {"trade": True, "order_usd": 25.0})
+            self.assertEqual(json.load(fh), {"trade": True, "order_usd": 25.0, "shorts": False})
         self.assertEqual(shim.trade_settings(), (True, 25.0))
         self.assertIn("$25", shim.wallet_reply("status"))
         items = self.items(shim.panel_view("en"))
         self.assertTrue(next(i for i in items if i["type"] == "toggle")["value"])
         self.assertEqual(next(i for i in items if i.get("id") == "order_usd")["value"], "25")
+
+    def test_shorts_are_off_until_turned_on(self):
+        self.assertFalse(shim.shorts_allowed())
+        toggles = [i for i in self.items(shim.panel_view("en")) if i["type"] == "toggle"]
+        self.assertEqual([(i["id"], i["value"]) for i in toggles], [("trade", False), ("shorts", False)])
+        shim.panel_act("save", {"trade": True, "order_usd": "25", "shorts": True}, "en")
+        self.assertTrue(shim.shorts_allowed())
+        self.assertTrue(next(i for i in self.items(shim.panel_view("en")) if i.get("id") == "shorts")["value"])
+        shim.panel_act("save", {"trade": True, "order_usd": "25", "shorts": "yes"}, "en")
+        self.assertFalse(shim.shorts_allowed())
 
     def test_the_defaults_until_saved(self):
         shim.TRADE_ENABLED, shim.TRADE_ORDER_USD = True, 10.0

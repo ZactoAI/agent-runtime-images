@@ -65,6 +65,133 @@ class Orders(unittest.TestCase):
     def test_the_mandates_that_allowed_it(self):
         self.assertEqual(t.allowed_by({"decisions": [{"mandate": "a"}, {"mandate": "b"}]}), "allowed by a, b")
         self.assertEqual(t.allowed_by({}), "allowed")
+        self.assertEqual(t.allowed_by({"signature": "0x", "mandates": []}), "no mandate")
+
+
+class Positions(unittest.TestCase):
+    def test_what_a_rating_does_with_the_position(self):
+        self.assertEqual(t.plan("buy", 0, False), "open_long")
+        self.assertEqual(t.plan("buy", 0.5, False), "open_long")
+        self.assertEqual(t.plan("buy", -0.5, False), "close_short")
+        self.assertEqual(t.plan("sell", 0.5, False), "close_long")
+        self.assertEqual(t.plan("sell", 0.5, True), "close_long")
+        self.assertIsNone(t.plan("sell", 0, False))
+        self.assertEqual(t.plan("sell", 0, True), "open_short")
+        self.assertEqual(t.plan("sell", -0.5, True), "open_short")
+
+    def test_a_close_is_cut_into_orders_no_larger_than_one(self):
+        self.assertEqual(t.slices(0.25, 0.1, 2), [0.1, 0.1, 0.05])
+        self.assertEqual(t.slices(0.0003, 0.00103, 5), [0.0003])
+        self.assertEqual(t.slices(1.23456, 0.5, 3), [0.5, 0.5, 0.235])
+        self.assertEqual(t.slices(2, 0, 1), [2.0])  # no step: the whole at once
+        many = t.slices(100, 1, 0)
+        self.assertEqual((len(many), many[0]), (t.MAX_SLICES, 1.0))
+
+    def test_what_an_answer_filled(self):
+        ok = {"status": "ok", "response": {"data": {"statuses": [{"filled": {"totalSz": "0.1", "avgPx": "97000"}}]}}}
+        self.assertEqual(t.filled(ok), (0.1, 97000.0))
+        error = {"status": "ok", "response": {"data": {"statuses": [{"error": "Insufficient margin"}]}}}
+        self.assertEqual(t.filled(error), "Insufficient margin")
+        self.assertEqual(t.filled({"status": "err", "response": "bad nonce"}), "bad nonce")
+        self.assertEqual(t.filled(None), "None")
+
+
+def answer(size, px=100.0):
+    return {"status": "ok", "response": {"data": {"statuses": [{"filled": {"totalSz": str(size), "avgPx": str(px)}}]}}}
+
+
+class StandInSdk:
+    """hyperliquid.info.Info and hyperliquid.exchange.Exchange, as `place` uses them."""
+
+    def __init__(self, held=0.0, mid=100.0, answers=None):
+        self.held, self.mid, self.answers, self.sent = held, mid, list(answers or []), []
+        sdk = self
+
+        class Info:
+            def __init__(self, *_a, **_k):
+                pass
+
+            def meta(self):
+                return {"universe": [{"name": "ETH", "szDecimals": 2}]}
+
+            def user_state(self, _address):
+                return {"assetPositions": [{"position": {"coin": "ETH", "szi": str(sdk.held)}}] if sdk.held else []}
+
+            def all_mids(self):
+                return {"ETH": str(sdk.mid)}
+
+        class Exchange:
+            def __init__(self, wallet, *_a, **_k):
+                self.wallet = wallet
+
+            def _send(self, *call):
+                sdk.sent.append(call)
+                result = sdk.answers.pop(0)
+                if isinstance(result, Exception):
+                    raise result
+                self.wallet.why = "allowed by trade"
+                return result
+
+            def market_open(self, coin, is_buy, sz, px, slippage):
+                return self._send("open", coin, is_buy, sz)
+
+            def market_close(self, coin, sz, px, slippage):
+                return self._send("close", coin, sz)
+
+        exchange = type(sys)("hyperliquid.exchange")
+        exchange.Exchange, exchange.sign_l1_action = Exchange, None
+        info = type(sys)("hyperliquid.info")
+        info.Info = Info
+        self.modules = {"hyperliquid": type(sys)("hyperliquid"), "hyperliquid.exchange": exchange,
+                        "hyperliquid.info": info}
+
+    def place(self, rating, usd, shorts=False):
+        from unittest import mock
+        with mock.patch.dict(sys.modules, self.modules), \
+                mock.patch.object(t, "wallet_address", lambda: ADDRESS), \
+                mock.patch.object(t, "trading_account", lambda: ADDRESS):
+            return t.place("ETH-USD", rating, usd, shorts)
+
+
+class Places(unittest.TestCase):
+    def test_a_buy_opens_a_long_in_one_order(self):
+        sdk = StandInSdk(answers=[answer(0.25)])
+        self.assertEqual(sdk.place("Buy", 25), {"ok": True, "message": "bought 0.25 ETH at 100 (allowed by trade)"})
+        self.assertEqual(sdk.sent, [("open", "ETH", True, 0.25)])
+
+    def test_a_sell_closes_the_long_in_orders_no_larger_than_the_order_size(self):
+        sdk = StandInSdk(held=0.6, answers=[answer(0.25), answer(0.25), answer(0.1)])
+        result = sdk.place("Sell", 25)
+        self.assertEqual(result, {"ok": True, "message": "closed the long: 0.6 ETH at 100 (allowed by trade)"})
+        self.assertEqual(sdk.sent, [("close", "ETH", 0.25), ("close", "ETH", 0.25), ("close", "ETH", 0.1)])
+
+    def test_a_refusal_stops_the_close_and_says_what_is_left(self):
+        sdk = StandInSdk(held=0.6, answers=[answer(0.25), t.Refused("refused by the mandate \"trade\": daily limit")])
+        result = sdk.place("Sell", 25)
+        self.assertTrue(result["ok"])
+        self.assertIn("closed the long: 0.25 ETH", result["message"])
+        self.assertIn("0.35 ETH is still open, stopped: refused by the mandate", result["message"])
+        self.assertEqual(len(sdk.sent), 2)
+        nothing = StandInSdk(held=0.6, answers=[t.Refused("refused by the mandate \"trade\"")])
+        self.assertEqual(nothing.place("Sell", 25), {"ok": False, "message": "refused by the mandate \"trade\""})
+
+    def test_a_sell_with_no_long_opens_a_short_only_when_allowed(self):
+        sdk = StandInSdk()
+        self.assertIn("no ETH long to close (shorts are off)", sdk.place("Sell", 25)["message"])
+        self.assertEqual(sdk.sent, [])
+        sdk.answers = [answer(0.25)]
+        self.assertEqual(sdk.place("Sell", 25, shorts=True)["message"], "sold short 0.25 ETH at 100 (allowed by trade)")
+        self.assertEqual(sdk.sent, [("open", "ETH", False, 0.25)])
+
+    def test_a_buy_closes_a_short(self):
+        sdk = StandInSdk(held=-0.3, answers=[answer(0.25), answer(0.05)])
+        self.assertEqual(sdk.place("Buy", 25)["message"], "closed the short: 0.3 ETH at 100 (allowed by trade)")
+        self.assertEqual(sdk.sent, [("close", "ETH", 0.25), ("close", "ETH", 0.05)])
+
+    def test_an_order_the_exchange_did_not_fill(self):
+        bad = {"status": "ok", "response": {"data": {"statuses": [{"error": "Insufficient margin"}]}}}
+        sdk = StandInSdk(answers=[bad])
+        self.assertEqual(sdk.place("Buy", 25), {"ok": False, "message": "Hyperliquid did not fill the order: Insufficient margin"})
 
 
 ADDRESS = "0x" + "ab" * 20
@@ -220,6 +347,23 @@ class AfterAnalysis(unittest.TestCase):
         self.assertIn("rating is Hold", shim._trade(self.run_of("BTC-USD", "Hold")))
         shim.TRADE_ORDER_USD = 0
         self.assertIn("no order size", shim._trade(self.run_of("BTC-USD", "Buy")))
+
+    def test_shorts_are_passed_on_when_the_panel_allows_them(self):
+        tmp = tempfile.mkdtemp(prefix="hl-python-")
+        try:
+            fake = os.path.join(tmp, "python")
+            with open(fake, "w") as f:
+                f.write('#!/bin/sh\nfor a in "$@"; do [ "$a" = --shorts ] && s=yes; done\n'
+                        'echo "{\\"ok\\": true, \\"message\\": \\"shorts=${s:-no}\\"}"\n')
+            os.chmod(fake, 0o755)
+            shim.HL_PYTHON = fake
+            shim.save_trade_settings(True, 25.0)
+            self.assertIn("shorts=no", shim._trade(self.run_of("ETH-USD", "Sell")))
+            shim.save_trade_settings(True, 25.0, shorts=True)
+            self.assertTrue(shim.shorts_allowed())
+            self.assertIn("shorts=yes", shim._trade(self.run_of("ETH-USD", "Sell")))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
     def test_one_order_through_hl_trade(self):
         # A stand-in for the SDK venv: prints what hl_trade.py would.
