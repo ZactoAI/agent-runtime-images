@@ -42,6 +42,10 @@ coin units, prices in the quote currency, as numbers; they are rounded to what H
 - An order request in bulk_orders is {"coin", "is_buy", "sz", "limit_px", "order_type", "reduce_only"}; \
 grouping "normalTpsl" sends an entry with its take-profit and stop-loss.
 - market_open and market_close send an immediate order 5% (slippage) through the mid price.
+- Money is sent from where it is: usd_transfer(amount, destination) sends USDC from perps (up to \
+perps.withdrawable); spot_transfer(amount, destination, token) sends a spot balance, token as that \
+balance's "token" names it ("USDC:0x…"); usd_class_transfer(amount, to_perp) moves USDC between spot \
+and perps. Amounts are numbers in the token's units.
 - A coin is named as Hyperliquid names it: perpetuals by name (BTC), spot pairs as "BASE/QUOTE" or "@<index>".
 - {"method": "raw", "args": {"action": {...}}} sends an exchange action as Hyperliquid's API takes it, \
 for anything no method sends; {"method": "wait", "args": {"seconds": N}} waits between steps (a TWAP is \
