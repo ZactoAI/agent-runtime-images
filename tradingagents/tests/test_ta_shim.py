@@ -307,7 +307,9 @@ class TestResolveTurn(ShimTestCase):
 FAKE_CLI = Path(__file__).resolve().parent / "fake_tradingagents.py"
 
 
-class TestStream(ShimTestCase):
+class StreamCase(ShimTestCase):
+    """A shim served on a local port, with the stand-in CLI."""
+
     def setUp(self):
         super().setUp()
         os.environ["TA_BIN"] = str(FAKE_CLI)
@@ -342,6 +344,9 @@ class TestStream(ShimTestCase):
                     content += delta.get("content", "")
         return content, comments
 
+
+
+class TestStream(StreamCase):
     def test_console_sees_progress(self):
         content, comments = self.chat("Analyze NVDA on 2026-11-20")
         self.assertIn("running for", content)
@@ -412,3 +417,103 @@ class TestChannelGateway(ShimTestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+# -- results reach the owner: streamed, or posted to the console ----------
+
+class TestDelivery(StreamCase):
+    """A result is posted to the agent's chat in the console when no reply
+    sent it; a chat app waits for a plan to its end; the console sees each
+    step as it comes; the panel says what runs."""
+
+    def setUp(self):
+        super().setUp()
+        self.notices = []
+        hl = m.hl_trade
+        self._saved = (m.post_notice, m.NOTICE_GRACE_SECONDS, m.TRADES, m.TRADE_WAIT_SECONDS, m._json_lines,
+                       m._methods, hl.mandate_plan, hl.trading_account, hl.account_context)
+        m.post_notice = self.notices.append
+        m.NOTICE_GRACE_SECONDS = 3
+        m.TRADES = m.TradeSlot()
+        self.plan_seconds = 0.3
+        hl.mandate_plan = lambda: {"error": None, "mandates": [{"name": "t"}], "testnet": True, "usd": 15, "by": ["t"]}
+        hl.trading_account = lambda: "0x" + "1" * 40
+        hl.account_context = lambda *a, **k: {}
+        m._methods = lambda: {"order": {}}
+        m._json_lines = self.fake_json_lines
+
+    def tearDown(self):
+        hl = m.hl_trade
+        (m.post_notice, m.NOTICE_GRACE_SECONDS, m.TRADES, m.TRADE_WAIT_SECONDS, m._json_lines,
+         m._methods, hl.mandate_plan, hl.trading_account, hl.account_context) = self._saved
+        super().tearDown()
+
+    def fake_json_lines(self, cmd, stdin, timeout, each=None):
+        """The planner plans one order; the runner places it, step by step."""
+        if cmd[1].endswith("ta_plan.py"):
+            time.sleep(self.plan_seconds)
+            return {"ok": True, "note": "I buy a little BTC.", "steps": [{"method": "order", "args": {}}]}
+        time.sleep(0.3)
+        each({"ok": True, "step": "order", "message": "resting (allowed)"})
+        time.sleep(self.plan_seconds)
+        return {"ok": True, "message": "1 of 1 steps done"}
+
+    def post(self, text, stream=False):
+        body = json.dumps({"stream": stream, "messages": [{"role": "user", "content": text}]}).encode()
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.server.server_address[1]}/v1/chat/completions", data=body,
+            headers={"Authorization": "Bearer test-token", "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read())["choices"][0]["message"]["content"]
+
+    def test_an_analysis_nobody_waits_for_is_posted(self):
+        self.assertIn("Started", self.post("Analyze NVDA on 2026-11-20"))
+        _wait(lambda: self.notices, 20)
+        self.assertEqual(len(self.notices), 1)
+        self.assertIn("analysis complete", self.notices[0])
+        self.assertIn("1 of 1 steps done", self.notices[0])
+
+    def test_an_analysis_streamed_to_its_end_is_not_posted_again(self):
+        content, _ = self.chat("Analyze NVDA on 2026-11-20")
+        self.assertIn("1 of 1 steps done", content)
+        time.sleep(m.NOTICE_GRACE_SECONDS + 1.5)
+        self.assertEqual(self.notices, [])
+
+    def test_the_console_sees_each_step_once(self):
+        content, _ = self.chat("trade buy a little BTC")
+        self.assertLess(content.index("I buy a little BTC."), content.index("✓ order"))
+        self.assertEqual(content.count("✓ order: resting (allowed)"), 1)
+        self.assertIn("1 of 1 steps done on testnet", content)
+        time.sleep(m.NOTICE_GRACE_SECONDS + 1.5)
+        self.assertEqual(self.notices, [])
+
+    def test_a_plan_longer_than_the_reply_is_posted(self):
+        m.TRADE_WAIT_SECONDS, self.plan_seconds = 0.5, 2
+        content, _ = self.chat("trade buy a little BTC")
+        self.assertIn("posted in this chat", content)
+        self.assertNotIn("1 of 1 steps done", content)
+        _wait(lambda: self.notices, 15)
+        self.assertEqual(len(self.notices), 1)
+        self.assertIn("1 of 1 steps done on testnet", self.notices[0])
+
+    def test_a_chat_app_waits_for_the_plan(self):
+        m.TRADE_WAIT_SECONDS, self.plan_seconds = 0.5, 2
+        content, _ = self.chat("trade buy a little BTC", {"X-Hermes-Session-Id": "telegram:42"})
+        self.assertIn("1 of 1 steps done on testnet", content)
+        self.assertNotIn("posted in this chat", content)
+        time.sleep(m.NOTICE_GRACE_SECONDS + 1.5)
+        self.assertEqual(self.notices, [])
+
+    def test_the_panel_says_what_runs(self):
+        self.post("Analyze NVDA on 2026-11-20")
+        _wait(lambda: m.run_stage(m.SLOT.get()), 5)
+        items, busy = m.activity_items("en")
+        self.assertTrue(busy)
+        self.assertIn({"type": "value", "label": "Now", "value": "Market Analyst"}, items)
+        self.assertIn("NVDA 2026-11-20, running for", items[0]["value"])
+        _wait(lambda: m.SLOT.get().status == "done" and m.TRADES.current and m.TRADES.current.status == "done", 20)
+        items, busy = m.activity_items("en")
+        self.assertFalse(busy)
+        self.assertEqual(items[0], {"type": "value", "label": "Last analysis",
+                                    "value": f"NVDA 2026-11-20: Buy (took {m.SLOT.get().elapsed()})"})
+        self.assertIn({"type": "value", "label": "Last trading plan", "value": "1 of 1 steps done on testnet"}, items)

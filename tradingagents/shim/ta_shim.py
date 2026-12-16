@@ -83,6 +83,16 @@ PLAN_TIMEOUT_SECONDS = 300
 TRADE_WAIT_SECONDS = 600  # a streamed reply waits this long for a plan's steps
 TRADE_REPLY_SECONDS = 90  # a reply that is not streamed: under the backend's 120 s
 
+# A result nobody was there to read (the console closed, a reply that returned
+# before the plan was done) is posted to the agent's chat in the console, with
+# its gateway token (Zacto's POST /api/v1/runtime/chat/messages), which marks
+# the agent as having something new for its owner.
+NOTICE_PATH = "/api/v1/runtime/chat/messages"
+NOTICE_MAX_CHARS = 8000
+# How long a finished result waits for a reply still sending it, before it is
+# posted instead. A waiting reply sends it within a second of the end.
+NOTICE_GRACE_SECONDS = float(os.environ.get("TA_SHIM_NOTICE_GRACE_SECONDS", "15"))
+
 # Chat channels (Telegram, Feishu, ...): channel-gateway, embedded in the image
 # at /opt/channels (github.com/AttestX/channel-gateway). The shim starts it
 # beside itself; it stays idle until the platform writes a chat app's
@@ -334,7 +344,7 @@ class Run:
     __slots__ = (
         "ticker", "date", "started_at", "finished_at", "status",
         "proc", "log", "error", "decision", "report_path", "report_head",
-        "report_tail", "workspace_path", "trade",
+        "report_tail", "workspace_path", "trade", "listeners", "delivered",
     )
 
     def __init__(self, ticker: str, date: str) -> None:
@@ -352,6 +362,8 @@ class Run:
         self.report_tail: str | None = None
         self.workspace_path: str | None = None
         self.trade: "TradeJob | str | None" = None
+        self.listeners = 0  # replies waiting to send its result (_attach)
+        self.delivered = False  # its result reached the owner
 
     def elapsed(self) -> str:
         end = self.finished_at or time.time()
@@ -359,7 +371,35 @@ class Run:
         return f"{s // 60:02d}:{s % 60:02d}"
 
     def status_text(self) -> str:
-        return f"{self.ticker} {self.date} analysis in progress, running for {self.elapsed()}."
+        stage = run_stage(self)
+        now = f" Now: {stage}." if stage else ""
+        return f"{self.ticker} {self.date} analysis in progress, running for {self.elapsed()}.{now}"
+
+
+# The pipeline's agents, as TradingAgents names them in its output, in the
+# order they run. The last one its log names is where a run is now.
+STAGES = (
+    "Market Analyst", "Social Media Analyst", "Social Analyst", "News Analyst",
+    "Fundamentals Analyst", "Bull Researcher", "Bear Researcher", "Research Manager",
+    "Trader", "Aggressive Analyst", "Risky Analyst", "Conservative Analyst",
+    "Safe Analyst", "Neutral Analyst", "Risk Judge", "Portfolio Manager",
+)
+_STAGE_RE = re.compile("|".join(re.escape(s) for s in sorted(STAGES, key=len, reverse=True)), re.I)
+
+
+def run_stage(run: "Run") -> str | None:
+    """The pipeline agent a running analysis is at, from its log; None when
+    the log names none yet (or the run is over)."""
+    if run.status != "running":
+        return None
+    with log_lock:
+        lines = list(run.log)[-LOG_TAIL_LINES:]
+    for line in reversed(lines):
+        found = _STAGE_RE.findall(line)
+        if found:
+            name = found[-1].lower()
+            return next(s for s in STAGES if s.lower() == name)
+    return None
 
 
 class RunSlot:
@@ -503,6 +543,57 @@ def _pump(run: Run, proc: subprocess.Popen) -> None:
         run.status = "error"
         _log(f"run {run.ticker} {run.date} failed rc={rc}")
     run.finished_at = time.time()
+    # The result, with what it did on Hyperliquid, once its plan is done.
+    _deliver_unread(run, lambda: _result_text(run), ready=lambda: _run_ready(run))
+
+
+def _run_ready(run: Run) -> bool:
+    """Its result is whole: the run is over, and so is the plan it made."""
+    return run.status != "running" and (not isinstance(run.trade, TradeJob) or run.trade.status == "done")
+
+
+# ---------------------------------------------------------------------------
+# Results nobody was there to read: posted to the agent's chat in the console
+# ---------------------------------------------------------------------------
+
+_deliver_lock = threading.Lock()
+
+
+def _attach(obj) -> None:
+    """A reply is waiting to send `obj`'s result (a Run or a TradeJob)."""
+    with _deliver_lock:
+        obj.listeners += 1
+
+
+def _detach(obj) -> None:
+    with _deliver_lock:
+        obj.listeners -= 1
+
+
+def post_notice(text: str) -> None:
+    """Posts `text` to the agent's chat in the console, as the agent."""
+    hl_trade.zacto("POST", NOTICE_PATH, {"content": text[:NOTICE_MAX_CHARS]})
+
+
+def _deliver_unread(obj, text_of, ready=lambda: True) -> None:
+    """Once `ready()`, posts `text_of()` to the console unless a reply sends it
+    to the owner first (it sets `obj.delivered`). In the background."""
+    def watch() -> None:
+        while not ready():
+            time.sleep(1)
+        deadline = time.time() + NOTICE_GRACE_SECONDS
+        time.sleep(1)  # a waiting reply sends it within a second
+        while not obj.delivered and obj.listeners > 0 and time.time() < deadline:
+            time.sleep(0.5)
+        if obj.delivered:
+            return
+        obj.delivered = True
+        try:
+            post_notice(text_of())
+            _log("posted a result nobody was there to read to the console")
+        except hl_trade.Refused as exc:
+            _log(f"could not post a result to the console: {exc}")
+    threading.Thread(target=watch, daemon=True).start()
 
 
 def _collect_report(run: Run) -> None:
@@ -650,6 +741,12 @@ class TradeJob:
         self.note = ""
         self.lines: list[str] = []
         self.result = ""
+        self.listeners = 0  # replies waiting to send its result (_attach)
+        self.delivered = False  # its result reached the owner
+
+    def pieces(self) -> list[str]:
+        """What it has to say so far: the plan's note, then each step done."""
+        return ([self.note] if self.note else []) + list(self.lines)
 
     def text(self) -> str:
         parts = [self.note] if self.note else []
@@ -738,6 +835,8 @@ def _plan_and_run(job: TradeJob, instruction: str | None = None, run: "Run | Non
     def finish(result: str) -> None:
         job.result, job.status = result, "done"
         _log(f"trade ({job.why}): {job.text()}")
+        if run is None:  # an analysis's plan is told with its result
+            _deliver_unread(job, lambda: _trade_reply(job))
 
     plan = hl_trade.mandate_plan()
     if plan["error"]:
@@ -951,6 +1050,25 @@ PANEL_TEXT = {
         "The agent's mandates cannot be read from Zacto, so it does nothing: {reason}",
         "No se pueden leer los mandatos del agente en Zacto, así que no hace nada: {reason}",
     ),
+    "activity": ("进行中", "Activity", "Actividad"),
+    "analysis": ("分析", "Analysis", "Análisis"),
+    "analysis_running": ("{ticker} {date}，已运行 {elapsed}", "{ticker} {date}, running for {elapsed}",
+                         "{ticker} {date}, en curso desde hace {elapsed}"),
+    "stage": ("当前步骤", "Now", "Ahora"),
+    "analysis_note": (
+        "分析通常需要 10 到 40 分钟。完成后结果会发到这个 Agent 的对话里。",
+        "An analysis usually takes 10 to 40 minutes. Its result is posted in this agent's chat when it is done.",
+        "Un análisis suele tardar de 10 a 40 minutos. Su resultado se publica en el chat de este agente al terminar.",
+    ),
+    "last_analysis": ("上次分析", "Last analysis", "Último análisis"),
+    "analysis_done": ("{ticker} {date}：{decision}（用时 {elapsed}）", "{ticker} {date}: {decision} (took {elapsed})",
+                      "{ticker} {date}: {decision} (tardó {elapsed})"),
+    "analysis_failed": ("{ticker} {date}：失败", "{ticker} {date}: failed", "{ticker} {date}: falló"),
+    "no_decision": ("已完成", "done", "terminado"),
+    "plan": ("交易计划", "Trading plan", "Plan de trading"),
+    "plan_planning": ("规划中，已 {elapsed}", "planning, for {elapsed}", "planificando, desde hace {elapsed}"),
+    "plan_running": ("执行中，已完成 {done} 步", "running, {done} steps done", "en curso, {done} pasos hechos"),
+    "last_plan": ("上次交易计划", "Last trading plan", "Último plan de trading"),
     "unknown": ("没有这个操作。", "There is no such action.", "No existe esa acción."),
     "failed": ("没有完成：{reason}", "That did not go through: {reason}", "No se completó: {reason}"),
 }
@@ -1064,12 +1182,65 @@ def panel_view(locale: str) -> dict:
         {"title": t("wallet_testnet" if testnet else "wallet"), "items": wallet},
         {"title": t("trading"), "items": plan_items(plan, locale)},
     ]
+    activity, busy = activity_items(locale)
+    if activity:
+        sections.insert(0, {"title": t("activity"), "items": activity})
     panel = {"title": t("title"), "sections": sections}
+    if busy:
+        # The console asks again after this long while something runs.
+        panel["refresh_seconds"] = PANEL_REFRESH_SECONDS
     if address:
         warning = before_delete(wallet_held, testnet, locale)
         if warning:
             panel["before_delete"] = warning
     return panel
+
+
+PANEL_REFRESH_SECONDS = 15
+
+
+def _mmss(seconds: float) -> str:
+    s = max(0, int(seconds))
+    return f"{s // 60:02d}:{s % 60:02d}"
+
+
+def activity_items(locale: str) -> tuple[list[dict], bool]:
+    """What runs now, or ran last: the analysis (where it is, or its
+    verdict) and the trading plan (planning, its steps, or its result). And
+    whether anything is still running."""
+    t = lambda key, **v: tr(locale, key, **v)  # noqa: E731
+    items, busy = [], False
+    run = SLOT.get()
+    if run is not None:
+        if run.status == "running":
+            busy = True
+            items.append({"type": "value", "label": t("analysis"),
+                          "value": t("analysis_running", ticker=run.ticker, date=run.date, elapsed=run.elapsed())})
+            stage = run_stage(run)
+            if stage:
+                items.append({"type": "value", "label": t("stage"), "value": stage})
+            items.append(_text(t("analysis_note"), "muted"))
+        elif run.status == "error":
+            items.append({"type": "value", "label": t("last_analysis"),
+                          "value": t("analysis_failed", ticker=run.ticker, date=run.date)})
+        else:
+            items.append({"type": "value", "label": t("last_analysis"),
+                          "value": t("analysis_done", ticker=run.ticker, date=run.date,
+                                     decision=run.decision or t("no_decision"), elapsed=run.elapsed())})
+    job = TRADES.current
+    if job is not None:
+        if job.status == "planning":
+            busy = True
+            items.append({"type": "value", "label": t("plan"),
+                          "value": t("plan_planning", elapsed=_mmss(time.time() - job.started_at))})
+        elif job.status == "running":
+            busy = True
+            items.append({"type": "value", "label": t("plan"), "value": t("plan_running", done=len(job.lines))})
+        elif job.result:
+            items.append({"type": "value", "label": t("last_plan"), "value": job.result[:200]})
+        for line in job.lines[-5:] if job.status != "planning" else []:
+            items.append(_text(line[:300], "muted"))
+    return items, busy
 
 
 def panel_act(action: str, inputs: dict, locale: str) -> tuple[int, dict]:
@@ -1231,26 +1402,55 @@ def _reply(handler: BaseHTTPRequestHandler, stream: bool, content: str) -> None:
         _send_chat_completion(handler, content)
 
 
+IN_BACKGROUND = "It goes on in the background: its result will be posted in this chat when it is done (or send 'trade status')."
+
+
 def _trade_reply(job: TradeJob) -> str:
     text = f"Hyperliquid:\n{job.text()}"
     if job.status != "done":
-        text += "\nIt goes on in the background: send 'trade status' for the rest."
+        text += "\n" + IN_BACKGROUND
     return text
 
 
-def _await_trade(handler: BaseHTTPRequestHandler, job: TradeJob, from_channel: bool, limit: float) -> bool:
-    """Heartbeats while `job` plans and runs, up to `limit` seconds; False
-    when the client is gone (the job goes on)."""
-    deadline, last_beat = time.time() + limit, time.time()
-    while job.status != "done" and time.time() < deadline:
+def _trade_tail(job: TradeJob, shown: int, done: bool) -> str:
+    """The rest of a streamed plan's reply, after the `shown` pieces sent;
+    `done`: the job was done before its pieces were read."""
+    rest = job.pieces()[shown:]
+    if done:
+        rest += [job.result] if job.result else []
+    else:
+        rest += ["running…" if job.status == "running" else "planning…", IN_BACKGROUND]
+    return "\n".join(p for p in rest if p)
+
+
+def _await_trade(handler: BaseHTTPRequestHandler, job: TradeJob, from_channel: bool, limit: float,
+                 progress: bool = False) -> int | None:
+    """Waits while `job` plans and runs. A chat app waits until it is done:
+    channel-gateway sets no overall limit as long as a heartbeat (an SSE
+    comment) comes every few minutes, and shows nothing before the end
+    (CONTRACT.md). The console waits up to `limit` seconds and, with
+    `progress`, is sent each piece (the plan's note, each step) as it comes.
+    Returns how many pieces were sent; None when the client is gone (the job
+    goes on, and its result is posted to the console if nobody reads it)."""
+    deadline = None if from_channel else time.time() + limit
+    last_beat, shown = time.time(), 0
+    while job.status != "done" and (deadline is None or time.time() < deadline):
         time.sleep(0.5)
+        if progress and not from_channel:
+            new = job.pieces()[shown:]
+            if new:
+                if not _sse_chunk(handler, {"role": "assistant", "content": "\n".join(new) + "\n"}, None):
+                    return None
+                shown += len(new)
+                last_beat = time.time()
+                continue
         if time.time() - last_beat >= HEARTBEAT_SECONDS:
             alive = (_sse_comment(handler, "trading") if from_channel else
                      _sse_chunk(handler, {"role": "assistant", "content": "…\n"}, None))
             if not alive:
-                return False
+                return None
             last_beat = time.time()
-    return True
+    return shown
 
 
 def _handle_chat(handler: BaseHTTPRequestHandler, body: bytes, from_channel: bool = False) -> None:
@@ -1302,8 +1502,11 @@ def _handle_chat(handler: BaseHTTPRequestHandler, body: bytes, from_channel: boo
         kind, instruction = trade
         if kind == "status":
             job = TRADES.current
+            done = job is not None and job.status == "done"
             _reply(handler, stream, f"Hyperliquid:\n{job.text()}" if job else
                    "No plan has run yet. Send 'trade' and what to do, e.g. 'trade short 0.01 BTC at 3x'.")
+            if done:
+                job.delivered = True
             return
         job, started = TRADES.start("instruction", instruction=instruction)
         if not started:
@@ -1313,16 +1516,30 @@ def _handle_chat(handler: BaseHTTPRequestHandler, body: bytes, from_channel: boo
             _send_sse_start(handler)
             if not _sse_chunk(handler, {"role": "assistant", "content": "Planning on Hyperliquid…\n"}, None):
                 return
-            if not _await_trade(handler, job, from_channel, TRADE_WAIT_SECONDS):
-                return
-            _sse_chunk(handler, {"role": "assistant", "content": _trade_reply(job) + "\n"}, None)
+            _attach(job)
+            try:
+                shown = _await_trade(handler, job, from_channel, TRADE_WAIT_SECONDS, progress=True)
+                if shown is None:
+                    return
+                done = job.status == "done"
+                if _sse_chunk(handler, {"role": "assistant", "content": _trade_tail(job, shown, done) + "\n"}, None) and done:
+                    job.delivered = True
+            finally:
+                _detach(job)
             _sse_chunk(handler, {}, "stop")
             _sse_done(handler)
         else:
-            deadline = time.time() + TRADE_REPLY_SECONDS
-            while job.status != "done" and time.time() < deadline:
-                time.sleep(0.5)
-            _send_chat_completion(handler, _trade_reply(job))
+            _attach(job)
+            try:
+                deadline = time.time() + TRADE_REPLY_SECONDS
+                while job.status != "done" and time.time() < deadline:
+                    time.sleep(0.5)
+                done = job.status == "done"
+                _send_chat_completion(handler, _trade_reply(job))
+                if done:
+                    job.delivered = True
+            finally:
+                _detach(job)
         return
 
     parsed = parse_request(text)
@@ -1365,7 +1582,10 @@ def _handle_chat(handler: BaseHTTPRequestHandler, body: bytes, from_channel: boo
             else:
                 content = run.status_text()
         else:
+            ready = _run_ready(run)
             content = _result_text(run)
+            if ready:
+                run.delivered = True
         _send_chat_completion(handler, content)
         return
 
@@ -1390,8 +1610,11 @@ def _handle_chat(handler: BaseHTTPRequestHandler, body: bytes, from_channel: boo
             _sse_chunk(handler, {}, "stop")
             _sse_done(handler)
             return
+        ready = _run_ready(run)
         if not _sse_chunk(handler, {"role": "assistant", "content": _result_text(run) + "\n"}, None):
             return
+        if ready:
+            run.delivered = True
         _sse_chunk(handler, {}, "stop")
         _sse_done(handler)
         return
@@ -1399,6 +1622,15 @@ def _handle_chat(handler: BaseHTTPRequestHandler, body: bytes, from_channel: boo
     # We own this run: heartbeat until it finishes (or the client drops).
     # Sleep in chunks no larger than the heartbeat interval so a heartbeat
     # actually fires at ~HEARTBEAT_SECONDS, not only at multiples of 5.
+    _attach(run)
+    try:
+        _follow_run(handler, run, from_channel)
+    finally:
+        _detach(run)
+
+
+def _follow_run(handler: BaseHTTPRequestHandler, run: Run, from_channel: bool) -> None:
+    """Streams the run this reply started, to its end (or the client drops)."""
     chunk = min(5.0, max(0.5, HEARTBEAT_SECONDS))
     last_beat = time.time()
     while run.status == "running":
@@ -1409,15 +1641,21 @@ def _handle_chat(handler: BaseHTTPRequestHandler, body: bytes, from_channel: boo
             if from_channel:
                 alive = _sse_comment(handler, f"running for {run.elapsed()}")
             else:
-                alive = _sse_chunk(handler, {"role": "assistant", "content": f"\nrunning for {run.elapsed()}\n"}, None)
+                stage = run_stage(run)
+                now = f" · {stage}" if stage else ""
+                alive = _sse_chunk(handler, {"role": "assistant", "content": f"\nrunning for {run.elapsed()}{now}\n"}, None)
             if not alive:
                 return  # client gone; run continues in background
             last_beat = time.time()
 
-    if isinstance(run.trade, TradeJob) and not _await_trade(handler, run.trade, from_channel, TRADE_WAIT_SECONDS):
+    if isinstance(run.trade, TradeJob) and _await_trade(handler, run.trade, from_channel, TRADE_WAIT_SECONDS) is None:
         return
+    ready = _run_ready(run)
     final = _result_text(run)
-    _sse_chunk(handler, {"role": "assistant", "content": "\n" + final + "\n"}, None)
+    if not _sse_chunk(handler, {"role": "assistant", "content": "\n" + final + "\n"}, None):
+        return
+    if ready:
+        run.delivered = True
     _sse_chunk(handler, {}, "stop")
     _sse_done(handler)
 

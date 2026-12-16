@@ -14,7 +14,7 @@ Upstream publishes no registry image, so it is built here:
 # from a clone of this repo):
 docker build \
   --build-arg TA_VERSION=v0.7.1 \
-  -t clawup/tradingagents:0.7.1-shim15 \
+  -t clawup/tradingagents:0.7.1-shim16 \
   -f Dockerfile .
 
 # GHCR publish: merge to main or dispatch publish-runtime-image (see repo workflow)
@@ -42,6 +42,22 @@ PID 1 and `exec`s the shim; there is deliberately no ENTRYPOINT in the image.
 `appuser` is uid/gid 1000, matching the provisioner's deploy-account
 resolution for the `tradingagents` runtime type. Full design:
 Zacto's `design/tradingagents-runtime.md`.
+
+## Long runs: progress, and results nobody waited for
+
+An analysis takes 10-40 minutes and a trading plan up to a few minutes, so the
+owner rarely waits for one:
+
+- **The console** is sent each step of a plan as it is done, and an analysis's
+  stage (the pipeline agent it is at) with its heartbeat. The agent's panel has
+  an Activity section (what runs, where it is, the last result) and asks the
+  console to refresh it (`refresh_seconds`) while something runs.
+- **A chat app** (channel-gateway) waits for a plan to its end, with SSE-comment
+  heartbeats: the gateway sets no overall limit and shows only the final answer.
+- **A result no reply sent** (the console was closed, or a reply ended before
+  the plan did) is posted to the agent's chat in the console, with its gateway
+  token: Zacto's `POST /api/v1/runtime/chat/messages`, which also marks the
+  agent as having something new for its owner.
 
 ## Chat channels
 
@@ -209,7 +225,7 @@ docker run -d --name ta-e2e \
   -e OPENCLAW_STATE_DIR=/home/appuser/.tradingagents \
   -e OPENCLAW_GATEWAY_TOKEN=e2e-token -e MOCK_KEY=mock-key \
   -p 127.0.0.1:18788:18789 \
-  clawup/tradingagents:0.7.1-shim15 \
+  clawup/tradingagents:0.7.1-shim16 \
   sh -lc "TA_MODE='compatible' TA_LLM_PROVIDER='' TA_QUICK_MODEL='mock-model' \
 TA_DEEP_MODEL='mock-model' TA_BACKEND_URL='http://host.docker.internal:9999/v1' \
 TA_API_KEY_ENV='MOCK_KEY' TA_API_KEY_RAW=\"\${MOCK_KEY:-}\" \
