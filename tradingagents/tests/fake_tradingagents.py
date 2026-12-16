@@ -14,6 +14,7 @@ parser.add_argument("--ticker", required=True)
 parser.add_argument("--date", required=True)
 args, _ = parser.parse_known_args()
 
+print("Market Analyst: reading the market", flush=True)  # the pipeline names its agents as it goes
 time.sleep(float(os.environ.get("TA_FAKE_SECONDS", "2")))
 stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 out = os.path.join(os.path.expanduser("~"), ".tradingagents", "logs", "reports", f"{args.ticker}_{stamp}")

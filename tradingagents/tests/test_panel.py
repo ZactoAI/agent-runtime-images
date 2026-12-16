@@ -166,7 +166,8 @@ class Shows(PanelCase):
         self.assertEqual(panel["title"], "交易")
         self.assertEqual(shim.panel_view("fr")["title"], "Trading")
         values = dict(reason="r", amount="1", to="0x", account="0x", what="w", usd="$1", names="n",
-                      coins="BTC", where="on Hyperliquid")
+                      coins="BTC", where="on Hyperliquid", ticker="BTC-USD", date="2026-12-15",
+                      elapsed="01:00", decision="Buy", done="1")
         for key, texts in shim.PANEL_TEXT.items():
             self.assertEqual(len(texts), 3, key)
             for locale in shim.LOCALES:
