@@ -84,13 +84,15 @@ TRADE_WAIT_SECONDS = 600  # a streamed reply waits this long for a plan's steps
 TRADE_REPLY_SECONDS = 90  # a reply that is not streamed: under the backend's 120 s
 
 # A result nobody was there to read (the console closed, a reply that returned
-# before the plan was done) is posted to the agent's chat in the console, with
-# its gateway token (Zacto's POST /api/v1/runtime/chat/messages), which marks
-# the agent as having something new for its owner.
-NOTICE_PATH = "/api/v1/runtime/chat/messages"
-NOTICE_MAX_CHARS = 8000
+# before the plan was done) is kept in the agent's feed ($TA_STATE_DIR/feed.json,
+# the last FEED_KEEP), which the console asks for with a panel request
+# `{"feed": {"after": id}}` and shows in the agent's chat. The agent posts
+# nothing anywhere.
+FEED_KEEP = 50
+FEED_SENT = 20
+FEED_MAX_CHARS = 8000
 # How long a finished result waits for a reply still sending it, before it is
-# posted instead. A waiting reply sends it within a second of the end.
+# kept in the feed instead. A waiting reply sends it within a second of the end.
 NOTICE_GRACE_SECONDS = float(os.environ.get("TA_SHIM_NOTICE_GRACE_SECONDS", "15"))
 
 # Chat channels (Telegram, Feishu, ...): channel-gateway, embedded in the image
@@ -570,13 +572,54 @@ def _detach(obj) -> None:
         obj.listeners -= 1
 
 
-def post_notice(text: str) -> None:
-    """Posts `text` to the agent's chat in the console, as the agent."""
-    hl_trade.zacto("POST", NOTICE_PATH, {"content": text[:NOTICE_MAX_CHARS]})
+_feed_lock = threading.Lock()
+
+
+def _feed_file() -> str:
+    return os.path.join(DATA_ROOT, "feed.json")
+
+
+def _feed_read() -> list:
+    try:
+        with open(_feed_file(), encoding="utf-8") as f:
+            items = json.load(f)
+        return [i for i in items if isinstance(i, dict) and isinstance(i.get("id"), str)]
+    except (OSError, ValueError):
+        return []
+
+
+def feed_add(text: str) -> None:
+    """Keeps `text` in the feed, for the console to show in the agent's chat."""
+    with _feed_lock:
+        items = _feed_read()
+        last = items[-1]["id"] if items else "f0"
+        try:
+            seq = int(last.lstrip("f")) + 1
+        except ValueError:
+            seq = len(items) + 1
+        at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        items.append({"id": f"f{seq}", "at": at, "text": text[:FEED_MAX_CHARS]})
+        items = items[-FEED_KEEP:]
+        os.makedirs(DATA_ROOT, exist_ok=True)
+        tmp = _feed_file() + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(items, f, ensure_ascii=False)
+        os.replace(tmp, _feed_file())
+
+
+def feed_view(after) -> dict:
+    """The panel's `feed` answer: what came after `after` (all kept, when it
+    is not one of them), oldest first, at most FEED_SENT."""
+    with _feed_lock:
+        items = _feed_read()
+    ids = [i["id"] for i in items]
+    if isinstance(after, str) and after in ids:
+        items = items[ids.index(after) + 1:]
+    return {"feed": {"items": items[-FEED_SENT:], "latest": ids[-1] if ids else None}}
 
 
 def _deliver_unread(obj, text_of, ready=lambda: True) -> None:
-    """Once `ready()`, posts `text_of()` to the console unless a reply sends it
+    """Once `ready()`, keeps `text_of()` in the feed unless a reply sends it
     to the owner first (it sets `obj.delivered`). In the background."""
     def watch() -> None:
         while not ready():
@@ -589,10 +632,10 @@ def _deliver_unread(obj, text_of, ready=lambda: True) -> None:
             return
         obj.delivered = True
         try:
-            post_notice(text_of())
-            _log("posted a result nobody was there to read to the console")
-        except hl_trade.Refused as exc:
-            _log(f"could not post a result to the console: {exc}")
+            feed_add(text_of())
+            _log("kept a result nobody was there to read in the feed")
+        except OSError as exc:
+            _log(f"could not keep a result in the feed: {exc}")
     threading.Thread(target=watch, daemon=True).start()
 
 
@@ -1253,6 +1296,10 @@ def _handle_panel(handler: BaseHTTPRequestHandler, panel: dict) -> None:
     locale = panel.get("locale") if panel.get("locale") in LOCALES else "en"
     action = panel.get("action")
     try:
+        if "feed" in panel:
+            feed = panel["feed"] if isinstance(panel["feed"], dict) else {}
+            _send_json(handler, 200, feed_view(feed.get("after")))
+            return
         if action is None:
             _send_json(handler, 200, panel_view(locale))
             return

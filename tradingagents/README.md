@@ -14,7 +14,7 @@ Upstream publishes no registry image, so it is built here:
 # from a clone of this repo):
 docker build \
   --build-arg TA_VERSION=v0.7.1 \
-  -t clawup/tradingagents:0.7.1-shim16 \
+  -t clawup/tradingagents:0.7.1-shim17 \
   -f Dockerfile .
 
 # GHCR publish: merge to main or dispatch publish-runtime-image (see repo workflow)
@@ -55,9 +55,11 @@ owner rarely waits for one:
 - **A chat app** (channel-gateway) waits for a plan to its end, with SSE-comment
   heartbeats: the gateway sets no overall limit and shows only the final answer.
 - **A result no reply sent** (the console was closed, or a reply ended before
-  the plan did) is posted to the agent's chat in the console, with its gateway
-  token: Zacto's `POST /api/v1/runtime/chat/messages`, which also marks the
-  agent as having something new for its owner.
+  the plan did) is kept in the agent's feed (`$TA_STATE_DIR/feed.json`, the
+  last 50). The console asks for it with a panel request
+  `{"feed": {"after": "<id>"}}` (catalog capability `feed`), shows it in the
+  agent's chat, and marks the agent while it has items its owner has not seen.
+  The agent posts nothing to Zacto.
 
 ## Chat channels
 
@@ -225,7 +227,7 @@ docker run -d --name ta-e2e \
   -e OPENCLAW_STATE_DIR=/home/appuser/.tradingagents \
   -e OPENCLAW_GATEWAY_TOKEN=e2e-token -e MOCK_KEY=mock-key \
   -p 127.0.0.1:18788:18789 \
-  clawup/tradingagents:0.7.1-shim16 \
+  clawup/tradingagents:0.7.1-shim17 \
   sh -lc "TA_MODE='compatible' TA_LLM_PROVIDER='' TA_QUICK_MODEL='mock-model' \
 TA_DEEP_MODEL='mock-model' TA_BACKEND_URL='http://host.docker.internal:9999/v1' \
 TA_API_KEY_ENV='MOCK_KEY' TA_API_KEY_RAW=\"\${MOCK_KEY:-}\" \

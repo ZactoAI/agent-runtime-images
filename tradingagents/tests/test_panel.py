@@ -410,3 +410,39 @@ class OverChat(PanelCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class Feed(OverChat):
+    """What nobody received is kept in the agent, and the console asks for it."""
+
+    def feed(self, after=None):
+        ask = {"after": after} if after is not None else {}
+        status, answer = self.post({"model": "panel", "messages": [], "stream": False, "panel": {"feed": ask}})
+        self.assertEqual(status, 200)
+        return answer["feed"]
+
+    def test_empty_until_something_is_kept(self):
+        self.assertEqual(self.feed(), {"items": [], "latest": None})
+
+    def test_items_after_the_last_seen_oldest_first(self):
+        shim.feed_add("first result")
+        shim.feed_add("second result")
+        everything = self.feed()
+        self.assertEqual([i["text"] for i in everything["items"]], ["first result", "second result"])
+        self.assertEqual(everything["latest"], everything["items"][-1]["id"])
+        first = everything["items"][0]["id"]
+        self.assertEqual([i["text"] for i in self.feed(first)["items"]], ["second result"])
+        self.assertEqual(self.feed(everything["latest"])["items"], [])
+        # An id it no longer keeps (or never had) gets everything kept.
+        self.assertEqual(len(self.feed("f999x")["items"]), 2)
+
+    def test_kept_bounded_and_survives_a_restart(self):
+        for n in range(shim.FEED_KEEP + 5):
+            shim.feed_add(f"result {n}" + "x" * (shim.FEED_MAX_CHARS + 10))
+        kept = shim._feed_read()
+        self.assertEqual(len(kept), shim.FEED_KEEP)
+        self.assertTrue(all(len(i["text"]) == shim.FEED_MAX_CHARS for i in kept))
+        self.assertTrue(os.path.exists(os.path.join(shim.DATA_ROOT, "feed.json")))
+        answer = self.feed()
+        self.assertEqual(len(answer["items"]), shim.FEED_SENT)
+        self.assertEqual(answer["latest"], kept[-1]["id"])
