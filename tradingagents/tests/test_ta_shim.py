@@ -430,9 +430,9 @@ class TestDelivery(StreamCase):
         super().setUp()
         self.notices = []
         hl = m.hl_trade
-        self._saved = (m.feed_add, m.NOTICE_GRACE_SECONDS, m.TRADES, m.TRADE_WAIT_SECONDS, m._json_lines,
+        self._saved = (m.keep_unasked, m.NOTICE_GRACE_SECONDS, m.TRADES, m.TRADE_WAIT_SECONDS, m._json_lines,
                        m._methods, hl.mandate_plan, hl.trading_account, hl.account_context)
-        m.feed_add = self.notices.append
+        m.keep_unasked = self.notices.append
         m.NOTICE_GRACE_SECONDS = 3
         m.TRADES = m.TradeSlot()
         self.plan_seconds = 0.3
@@ -444,7 +444,7 @@ class TestDelivery(StreamCase):
 
     def tearDown(self):
         hl = m.hl_trade
-        (m.feed_add, m.NOTICE_GRACE_SECONDS, m.TRADES, m.TRADE_WAIT_SECONDS, m._json_lines,
+        (m.keep_unasked, m.NOTICE_GRACE_SECONDS, m.TRADES, m.TRADE_WAIT_SECONDS, m._json_lines,
          m._methods, hl.mandate_plan, hl.trading_account, hl.account_context) = self._saved
         super().tearDown()
 

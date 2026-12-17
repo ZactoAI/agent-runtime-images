@@ -54,12 +54,15 @@ owner rarely waits for one:
   console to refresh it (`refresh_seconds`) while something runs.
 - **A chat app** (channel-gateway) waits for a plan to its end, with SSE-comment
   heartbeats: the gateway sets no overall limit and shows only the final answer.
-- **A result no reply sent** (the console was closed, or a reply ended before
-  the plan did) is kept in the agent's feed (`$TA_STATE_DIR/feed.json`, the
-  last 50). The console asks for it with a panel request
-  `{"feed": {"after": "<id>"}}` (catalog capability `feed`), shows it in the
-  agent's chat, and marks the agent while it has items its owner has not seen.
-  The agent posts nothing to Zacto.
+- **The conversation is kept in the agent** (`$TA_STATE_DIR/history.json`, the
+  last 200 messages): what was asked, in the console or a chat app (`via:
+  "channel"`), what was answered (without heartbeats), and a result no reply
+  sent (the console was closed, or a reply ended before the plan did), marked
+  `unasked`. The console asks for it with a panel request
+  `{"history": {"after": "<id>"}}` (catalog capability `history`), shows it as
+  the agent's chat, and marks the agent while it has unasked messages its
+  owner has not seen. Zacto keeps none of it, and the agent posts nothing to
+  Zacto.
 
 ## Chat channels
 
