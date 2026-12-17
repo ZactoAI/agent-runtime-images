@@ -324,9 +324,8 @@ class MovesNoFunds(PanelCase):
         self.assertEqual(t.shown(0), "0")
 
 
-class OverChat(PanelCase):
-    """The panel arrives on /v1/chat/completions, and is answered even while
-    an analysis runs."""
+class ChatCase(PanelCase):
+    """A shim served over HTTP, with the stand-in CLI."""
 
     def setUp(self):
         super().setUp()
@@ -359,6 +358,12 @@ class OverChat(PanelCase):
                 return resp.status, json.load(resp)
         except urllib.error.HTTPError as e:
             return e.code, json.load(e)
+
+
+
+class OverChat(ChatCase):
+    """The panel arrives on /v1/chat/completions, and is answered even while
+    an analysis runs."""
 
     def test_answered_during_an_analysis_and_never_a_message(self):
         status, _ = self.post({"messages": [{"role": "user", "content": "Analyze BTC-USD on 2026-11-20"}]})
@@ -410,3 +415,61 @@ class OverChat(PanelCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class History(ChatCase):
+    """The conversation is kept in the agent, and the console asks for it."""
+
+    def history(self, after=None):
+        ask = {"after": after} if after is not None else {}
+        status, answer = self.post({"model": "panel", "messages": [], "stream": False, "panel": {"history": ask}})
+        self.assertEqual(status, 200)
+        return answer["history"]
+
+    def test_empty_until_something_is_said(self):
+        self.assertEqual(self.history(), {"items": [], "latest": None})
+
+    def test_a_turn_is_kept_and_a_panel_request_is_not(self):
+        status, _ = self.post({"messages": [{"role": "user", "content": "trade status"}]})
+        self.assertEqual(status, 200)
+        self.post({"model": "panel", "messages": [], "stream": False, "panel": {"locale": "en"}})
+        items = self.history()["items"]
+        self.assertEqual([i["role"] for i in items], ["user", "assistant"])
+        self.assertEqual(items[0]["text"], "trade status")
+        self.assertTrue(items[1]["text"])
+        self.assertNotIn("unasked", items[1])
+
+    def test_a_streamed_answer_is_kept(self):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.server.server_address[1]}/v1/chat/completions",
+            data=json.dumps({"stream": True, "messages": [{"role": "user", "content": "trade status"}]}).encode(),
+            headers={"Authorization": "Bearer test-token", "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            resp.read()
+        items = self.history()["items"]
+        self.assertEqual([i["role"] for i in items], ["user", "assistant"])
+        self.assertTrue(items[1]["text"])
+
+    def test_what_nobody_received_is_marked_unasked(self):
+        shim.history_add("user", "Analyze BTC-USD")
+        shim.keep_unasked("first result")
+        shim.keep_unasked("second result")
+        everything = self.history()
+        self.assertEqual([i.get("unasked", False) for i in everything["items"]], [False, True, True])
+        self.assertEqual(everything["latest"], everything["items"][-1]["id"])
+        first = everything["items"][1]["id"]
+        self.assertEqual([i["text"] for i in self.history(first)["items"]], ["second result"])
+        self.assertEqual(self.history(everything["latest"])["items"], [])
+        # An id it no longer keeps (or never had) gets everything kept.
+        self.assertEqual(len(self.history("m999x")["items"]), 3)
+
+    def test_kept_bounded_and_survives_a_restart(self):
+        for n in range(shim.HISTORY_KEEP + 5):
+            shim.history_add("assistant", f"result {n}" + "x" * (shim.HISTORY_MAX_CHARS + 10))
+        kept = shim._history_read()
+        self.assertEqual(len(kept), shim.HISTORY_KEEP)
+        self.assertTrue(all(len(i["text"]) == shim.HISTORY_MAX_CHARS for i in kept))
+        self.assertTrue(os.path.exists(os.path.join(shim.DATA_ROOT, "history.json")))
+        answer = self.history()
+        self.assertEqual(len(answer["items"]), shim.HISTORY_SENT)
+        self.assertEqual(answer["latest"], kept[-1]["id"])

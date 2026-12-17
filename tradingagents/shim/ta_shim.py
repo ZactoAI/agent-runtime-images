@@ -83,14 +83,17 @@ PLAN_TIMEOUT_SECONDS = 300
 TRADE_WAIT_SECONDS = 600  # a streamed reply waits this long for a plan's steps
 TRADE_REPLY_SECONDS = 90  # a reply that is not streamed: under the backend's 120 s
 
-# A result nobody was there to read (the console closed, a reply that returned
-# before the plan was done) is posted to the agent's chat in the console, with
-# its gateway token (Zacto's POST /api/v1/runtime/chat/messages), which marks
-# the agent as having something new for its owner.
-NOTICE_PATH = "/api/v1/runtime/chat/messages"
-NOTICE_MAX_CHARS = 8000
+# The conversation is kept in the agent ($TA_STATE_DIR/history.json, the last
+# HISTORY_KEEP messages): what was asked, in the console or a chat app, what
+# was answered, and a result nobody was there to read (the console closed, a
+# reply that returned before the plan was done), marked `unasked`. The console
+# asks for it with a panel request `{"history": {"after": id}}` and shows it
+# as the agent's chat; Zacto keeps none of it and the agent posts nothing.
+HISTORY_KEEP = 200
+HISTORY_SENT = 100
+HISTORY_MAX_CHARS = 20000
 # How long a finished result waits for a reply still sending it, before it is
-# posted instead. A waiting reply sends it within a second of the end.
+# kept as an unasked message instead. A waiting reply sends it within a second of the end.
 NOTICE_GRACE_SECONDS = float(os.environ.get("TA_SHIM_NOTICE_GRACE_SECONDS", "15"))
 
 # Chat channels (Telegram, Feishu, ...): channel-gateway, embedded in the image
@@ -570,14 +573,76 @@ def _detach(obj) -> None:
         obj.listeners -= 1
 
 
-def post_notice(text: str) -> None:
-    """Posts `text` to the agent's chat in the console, as the agent."""
-    hl_trade.zacto("POST", NOTICE_PATH, {"content": text[:NOTICE_MAX_CHARS]})
+_history_lock = threading.Lock()
+
+
+def _history_file() -> str:
+    return os.path.join(DATA_ROOT, "history.json")
+
+
+def _history_read() -> list:
+    try:
+        with open(_history_file(), encoding="utf-8") as f:
+            items = json.load(f)
+        return [i for i in items if isinstance(i, dict) and isinstance(i.get("id"), str)]
+    except (OSError, ValueError):
+        return []
+
+
+def history_add(role: str, text: str, unasked: bool = False, channel: bool = False) -> None:
+    """Keeps one message of the conversation. `unasked`: a result nobody was
+    there to read. `channel`: said in a chat app, not the console."""
+    text = (text or "").strip()
+    if not text:
+        return
+    with _history_lock:
+        items = _history_read()
+        last = items[-1]["id"] if items else "m0"
+        try:
+            seq = int(last.lstrip("m")) + 1
+        except ValueError:
+            seq = len(items) + 1
+        item = {"id": f"m{seq}", "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "role": role, "text": text[:HISTORY_MAX_CHARS]}
+        if unasked:
+            item["unasked"] = True
+        if channel:
+            item["via"] = "channel"
+        items = (items + [item])[-HISTORY_KEEP:]
+        os.makedirs(DATA_ROOT, exist_ok=True)
+        tmp = _history_file() + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(items, f, ensure_ascii=False)
+        os.replace(tmp, _history_file())
+
+
+def _keep(role: str, text: str, **marks) -> None:
+    """history_add that never fails the reply it records."""
+    try:
+        history_add(role, text, **marks)
+    except OSError as exc:
+        _log(f"could not keep a message in the history: {exc}")
+
+
+def history_view(after) -> dict:
+    """The panel's `history` answer: what came after `after` (all kept, when
+    it is not one of them), oldest first, at most HISTORY_SENT."""
+    with _history_lock:
+        items = _history_read()
+    ids = [i["id"] for i in items]
+    if isinstance(after, str) and after in ids:
+        items = items[ids.index(after) + 1:]
+    return {"history": {"items": items[-HISTORY_SENT:], "latest": ids[-1] if ids else None}}
+
+
+def keep_unasked(text: str) -> None:
+    """Keeps a result nobody was there to read, for the console to show."""
+    _keep("assistant", text, unasked=True)
 
 
 def _deliver_unread(obj, text_of, ready=lambda: True) -> None:
-    """Once `ready()`, posts `text_of()` to the console unless a reply sends it
-    to the owner first (it sets `obj.delivered`). In the background."""
+    """Once `ready()`, keeps `text_of()` as an unasked message unless a reply
+    sends it to the owner first (it sets `obj.delivered`). In the background."""
     def watch() -> None:
         while not ready():
             time.sleep(1)
@@ -588,11 +653,8 @@ def _deliver_unread(obj, text_of, ready=lambda: True) -> None:
         if obj.delivered:
             return
         obj.delivered = True
-        try:
-            post_notice(text_of())
-            _log("posted a result nobody was there to read to the console")
-        except hl_trade.Refused as exc:
-            _log(f"could not post a result to the console: {exc}")
+        keep_unasked(text_of())
+        _log("kept a result nobody was there to read")
     threading.Thread(target=watch, daemon=True).start()
 
 
@@ -1253,6 +1315,10 @@ def _handle_panel(handler: BaseHTTPRequestHandler, panel: dict) -> None:
     locale = panel.get("locale") if panel.get("locale") in LOCALES else "en"
     action = panel.get("action")
     try:
+        if "history" in panel:
+            ask = panel["history"] if isinstance(panel["history"], dict) else {}
+            _send_json(handler, 200, history_view(ask.get("after")))
+            return
         if action is None:
             _send_json(handler, 200, panel_view(locale))
             return
@@ -1299,7 +1365,11 @@ def _completion_id() -> str:
     return f"chatcmpl-shim-{uuid.uuid4().hex[:12]}"
 
 
-def _sse_chunk(handler: BaseHTTPRequestHandler, delta: dict, finish: str | None) -> bool:
+def _sse_chunk(handler: BaseHTTPRequestHandler, delta: dict, finish: str | None, keep: bool = True) -> bool:
+    """`keep`: the content is part of the answer (kept in the history), not a
+    heartbeat."""
+    if keep and delta.get("content"):
+        _said(handler, delta["content"])
     chunk = {
         "id": _completion_id(),
         "object": "chat.completion.chunk",
@@ -1338,7 +1408,14 @@ def _send_json(handler: BaseHTTPRequestHandler, status: int, obj: dict) -> None:
         pass
 
 
+def _said(handler: BaseHTTPRequestHandler, content: str) -> None:
+    said = getattr(handler, "said", None)
+    if said is not None:
+        said.append(content)
+
+
 def _send_chat_completion(handler: BaseHTTPRequestHandler, content: str) -> None:
+    _said(handler, content)
     _send_json(handler, 200, {
         "id": _completion_id(),
         "object": "chat.completion",
@@ -1446,7 +1523,7 @@ def _await_trade(handler: BaseHTTPRequestHandler, job: TradeJob, from_channel: b
                 continue
         if time.time() - last_beat >= HEARTBEAT_SECONDS:
             alive = (_sse_comment(handler, "trading") if from_channel else
-                     _sse_chunk(handler, {"role": "assistant", "content": "…\n"}, None))
+                     _sse_chunk(handler, {"role": "assistant", "content": "…\n"}, None, keep=False))
             if not alive:
                 return None
             last_beat = time.time()
@@ -1473,6 +1550,18 @@ def _handle_chat(handler: BaseHTTPRequestHandler, body: bytes, from_channel: boo
         _handle_panel(handler, payload["panel"])
         return
     text = last_user_text(payload.get("messages"))
+    # The turn is kept in the agent: the question now, the answer (what was
+    # sent of it, if the client leaves) when it ends.
+    _keep("user", text, channel=from_channel)
+    handler.said = []
+    try:
+        _chat_turn(handler, text, stream, from_channel)
+    finally:
+        _keep("assistant", "".join(handler.said), channel=from_channel)
+        handler.said = None
+
+
+def _chat_turn(handler: BaseHTTPRequestHandler, text: str, stream: bool, from_channel: bool) -> None:
 
     if not text.strip():
         content = HELP_TEXT
@@ -1643,7 +1732,7 @@ def _follow_run(handler: BaseHTTPRequestHandler, run: Run, from_channel: bool) -
             else:
                 stage = run_stage(run)
                 now = f" · {stage}" if stage else ""
-                alive = _sse_chunk(handler, {"role": "assistant", "content": f"\nrunning for {run.elapsed()}{now}\n"}, None)
+                alive = _sse_chunk(handler, {"role": "assistant", "content": f"\nrunning for {run.elapsed()}{now}\n"}, None, keep=False)
             if not alive:
                 return  # client gone; run continues in background
             last_beat = time.time()
