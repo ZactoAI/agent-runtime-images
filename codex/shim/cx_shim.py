@@ -83,6 +83,7 @@ def config():
     settings = {
         "model": os.environ.get("CX_MODEL", ""),
         "model_provider": "zacto",
+        "model_catalog_json": "/opt/cx-shim/models.json",  # see the Dockerfile
         "model_providers": {"zacto": {
             "name": "Zacto", "base_url": f"http://127.0.0.1:{MODEL_PORT}", "env_key": KEY_ENV,
             "wire_api": "responses", "supports_websockets": False,
@@ -137,9 +138,27 @@ def in_order(items):
     return out + said + calls
 
 
+def for_provider(body):
+    """A request as a provider other than OpenAI takes it. RouterBase serves one
+    model over several routes: some refuse `reasoning.effort`, and none can read
+    the reasoning another one encrypted."""
+    if isinstance(body.get("input"), list):
+        body["input"] = in_order(body["input"])
+    if urlsplit(BASE_URL).hostname == "api.openai.com":
+        return body
+    if isinstance(body.get("reasoning"), dict):
+        body["reasoning"].pop("effort", None)
+        if not body["reasoning"]:
+            del body["reasoning"]
+    if isinstance(body.get("include"), list):
+        body["include"] = [what for what in body["include"] if what != "reasoning.encrypted_content"]
+    if isinstance(body.get("input"), list):
+        body["input"] = [i for i in body["input"] if not (isinstance(i, dict) and i.get("type") == "reasoning" and i.get("encrypted_content"))]
+    return body
+
+
 class Model(BaseHTTPRequestHandler):
-    """Codex's requests, passed on to the model's provider as they are but for
-    the order above."""
+    """Codex's requests, passed on to the model's provider as it takes them."""
 
     def log_message(self, *_):
         pass
@@ -148,8 +167,7 @@ class Model(BaseHTTPRequestHandler):
         raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         try:
             body = json.loads(raw)
-            if isinstance(body.get("input"), list):
-                raw = json.dumps({**body, "input": in_order(body["input"])}).encode()
+            raw = json.dumps(for_provider(body)).encode()
         except (ValueError, AttributeError):
             pass
         self.close_connection = True
