@@ -31,7 +31,7 @@ env:
   # opencode/: bump to release a new build of the same upstream version.
   OPENCODE_REVISION: shim1
   # codex/: bump to release a new build of the same upstream version.
-  CODEX_REVISION: shim2
+  CODEX_REVISION: shim3
   # goose/: bump to release a new build of the same upstream version.
   GOOSE_REVISION: shim1
   # deerflow/: bump to release a new build of the same upstream version.

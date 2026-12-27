@@ -18,6 +18,7 @@ that goes ends the answer: that is how the owner stops one (Zacto's backend
 reads an answer to its end when a page is merely closed).
 """
 import hmac
+import hashlib
 import http.client
 import json
 import os
@@ -51,6 +52,15 @@ MAX_BODY = 8 * 1024 * 1024
 HISTORY = 100
 # Codex's config names the key's variable, so the key is not written to disk.
 KEY_ENV = "CX_API_KEY"
+# The owner's ChatGPT sign-in (the auth.json Codex makes), instead of a key.
+SIGN_IN_ENV = "CX_CHATGPT_AUTH"
+SIGN_IN = os.environ.get(SIGN_IN_ENV, "").strip()
+CHATGPT_URL = "https://chatgpt.com/backend-api/codex"
+AUTH_FILE = os.path.join(CODEX_HOME, "auth.json")
+# Which sign-in AUTH_FILE began as: the hash of what the owner gave.
+SIGN_IN_FILE = os.path.join(STATE, "sign-in.sha256")
+# The variables only the shim needs, kept from Codex and its commands.
+OURS = (SIGN_IN_ENV, "CLAWUP_OAUTH_CODEX_AUTH", "CLAWUP_OAUTH_PROVIDER")
 
 
 def log(*parts):
@@ -79,15 +89,54 @@ def mcp_servers():
             for name, app in apps.items()}
 
 
+def write_sign_in():
+    """Gives Codex the owner's ChatGPT sign-in. Codex renews it, and a renewal
+    ends the one before, so what the owner gave is used once: later starts keep
+    what Codex made of it, until the owner gives another."""
+    if not SIGN_IN:
+        for path in (AUTH_FILE, SIGN_IN_FILE):
+            if os.path.exists(path):
+                os.remove(path)
+        return
+    given = hashlib.sha256(SIGN_IN.encode()).hexdigest()
+    try:
+        with open(SIGN_IN_FILE) as f:
+            if f.read().strip() == given and os.path.exists(AUTH_FILE):
+                return
+    except FileNotFoundError:
+        pass
+    try:
+        auth = json.loads(SIGN_IN)
+        tokens = auth["tokens"]
+        if not all(isinstance(tokens[k], str) and tokens[k] for k in ("id_token", "access_token", "refresh_token")):
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        sys.exit("cx-shim: the ChatGPT sign-in is not a whole auth.json of Codex")
+    # Only the ChatGPT sign-in: an API key beside it would be used instead.
+    kept = {"OPENAI_API_KEY": None, "tokens": tokens}
+    if auth.get("last_refresh"):
+        kept["last_refresh"] = auth["last_refresh"]
+    write_file(AUTH_FILE, json.dumps(kept))
+    write_file(SIGN_IN_FILE, given)
+
+
+def provider():
+    """Always "zacto", which conversations are kept under, however it is paid."""
+    if SIGN_IN:
+        return {"name": "OpenAI", "base_url": BASE_URL or CHATGPT_URL, "requires_openai_auth": True,
+                "wire_api": "responses", "supports_websockets": False}
+    return {"name": "Zacto", "base_url": f"http://127.0.0.1:{MODEL_PORT}", "env_key": KEY_ENV,
+            "wire_api": "responses", "supports_websockets": False}
+
+
 def config():
     settings = {
         "model": os.environ.get("CX_MODEL", ""),
         "model_provider": "zacto",
-        "model_catalog_json": "/opt/cx-shim/models.json",  # see the Dockerfile
-        "model_providers": {"zacto": {
-            "name": "Zacto", "base_url": f"http://127.0.0.1:{MODEL_PORT}", "env_key": KEY_ENV,
-            "wire_api": "responses", "supports_websockets": False,
-        }},
+        # See the Dockerfile. OpenAI itself takes its models' own form.
+        "model_catalog_json": "/opt/cx-shim/models-openai.json" if SIGN_IN else "/opt/cx-shim/models.json",
+        "model_providers": {"zacto": provider()},
+        "cli_auth_credentials_store": "file",
         # Nobody is there to answer a prompt: the container is the boundary, and
         # the agent's mandates decide its tools when it has any.
         "approval_policy": "never",
@@ -96,10 +145,14 @@ def config():
         "check_for_update_on_startup": False,
         "analytics": {"enabled": False},
         "feedback": {"enabled": False},
-        "shell_environment_policy": {"exclude": [KEY_ENV, "OPENCLAW_GATEWAY_TOKEN"]},
+        "shell_environment_policy": {"exclude": [KEY_ENV, "OPENCLAW_GATEWAY_TOKEN", *OURS]},
         "projects": {WORKSPACE: {"trust_level": "trusted"}},
         "mcp_servers": mcp_servers(),
     }
+    if SIGN_IN:
+        settings["features"] = {"enable_request_compression": False}
+    if SIGN_IN and os.environ.get("CX_CHATGPT_ACCOUNT_URL"):  # tests: who answers for the account
+        settings["chatgpt_base_url"] = os.environ["CX_CHATGPT_ACCOUNT_URL"]
     window = os.environ.get("CX_CONTEXT_WINDOW", "")
     if window:
         settings["model_context_window"] = int(window)
@@ -115,6 +168,7 @@ def write_file(path, text):
 
 def write_config():
     os.makedirs(CODEX_HOME, exist_ok=True)
+    write_sign_in()
     write_file(os.path.join(CODEX_HOME, "config.toml"), config())
 
 
@@ -696,7 +750,7 @@ def main():
     if not TOKEN:
         sys.exit("cx-shim: OPENCLAW_GATEWAY_TOKEN is not set")
     os.makedirs(WORKSPACE, exist_ok=True)
-    env = {**os.environ, "CODEX_HOME": CODEX_HOME}
+    env = {**{k: v for k, v in os.environ.items() if k not in OURS}, "CODEX_HOME": CODEX_HOME}
     gateway = ThreadingHTTPServer(("0.0.0.0", PORT), Gateway)
     gateway.daemon_threads = True
     stopping = threading.Event()

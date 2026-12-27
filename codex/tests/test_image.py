@@ -1,8 +1,9 @@
 """The built image end to end: a stand-in model, a connected app and Zacto's
 mandates on the host, the real Codex and shim in the container.
 
-    CX_IMAGE=clawup/codex:0.180.0-shim2 python3 -m unittest -v codex/tests/test_image.py
+    CX_IMAGE=clawup/codex:0.180.0-shim3 python3 -m unittest -v codex/tests/test_image.py
 """
+import base64
 import http.client
 import json
 import os
@@ -13,10 +14,11 @@ import unittest
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-IMAGE = os.environ.get("CX_IMAGE", "clawup/codex:0.180.0-shim2")
+IMAGE = os.environ.get("CX_IMAGE", "clawup/codex:0.180.0-shim3")
 TOKEN = "gateway-token"
 ASKED = []       # what the agent asked its mandates
 MODEL_CALLS = [] # requests the model got
+RENEWALS = []    # sign-ins renewed
 
 
 class Host(BaseHTTPRequestHandler):
@@ -33,10 +35,18 @@ class Host(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
+        if self.path.endswith("/wham/accounts/check"):
+            return self.reply(200, {"accounts": [{"id": "acct", "workspace_backend_origin": "https://chatgpt.com", "account_routing_override": "NO_CONSTRAINT"}]})
         self.reply(405, {})
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/oauth/token":
+            # OpenAI's: each renewal ends the token it was asked with.
+            RENEWALS.append(body["refresh_token"])
+            if RENEWALS.count(body["refresh_token"]) > 1:
+                return self.reply(401, {"error": {"code": "refresh_token_reused", "message": "used"}})
+            return self.reply(200, sign_in(3600, body["refresh_token"] + "+")["tokens"])
         if self.path.endswith("/decide"):
             ASKED.append((self.headers.get("Authorization"), body))
             allowed = "forbidden" not in json.dumps(body["arguments"])
@@ -53,6 +63,8 @@ class Host(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", "0")
                 return self.end_headers()
             return self.reply(200, {"jsonrpc": "2.0", "id": body["id"], "result": result})
+        if not self.path.endswith("/responses"):
+            return self.reply(404, {})
         self.model(body)
 
     def model(self, body):
@@ -121,19 +133,31 @@ class Host(BaseHTTPRequestHandler):
             pass
 
 
+def sign_in(expires, refresh):
+    """An auth.json as `codex login` makes it."""
+    def jwt(**claims):
+        part = lambda v: base64.urlsafe_b64encode(json.dumps(v).encode()).decode().rstrip("=")
+        return ".".join([part({"alg": "none"}), part({"exp": int(time.time()) + expires, "email": "a@example.com",
+                         "https://api.openai.com/auth": {"chatgpt_account_id": "acct", "chatgpt_user_id": "user", "chatgpt_plan_type": "plus"}, **claims}), "sig"])
+    return {"OPENAI_API_KEY": "not-this-one", "tokens": {"id_token": jwt(), "access_token": jwt(jti=refresh), "refresh_token": refresh, "account_id": "acct"},
+            "last_refresh": "2026-12-01T00:00:00Z"}
+
+
 class Agent:
-    def __init__(self, host_port, **env):
+    def __init__(self, host_port, volume=None, **env):
         self.name = "cx-test-" + uuid.uuid4().hex[:8]
         env = {"OPENCLAW_GATEWAY_TOKEN": TOKEN, "CX_MODEL": "vendor/model-1", "CX_API_KEY": "model-key",
                "CX_BASE_URL": f"http://host.docker.internal:{host_port}/v1", "CLAWUP_API_URL": f"http://host.docker.internal:{host_port}", **env}
         args = [x for k, v in env.items() for x in ("-e", f"{k}={v}")]
-        subprocess.run(["docker", "run", "-d", "--name", self.name, "--add-host", "host.docker.internal:host-gateway",
+        if volume:
+            args += ["-v", f"{volume}:/home/node/.codex-agent"]
+        subprocess.run(["docker", "run", "-d", "--name", self.name, "--add-host", "host.docker.internal:host-gateway", "--add-host", "chatgpt.test:host-gateway",
                         "-p", "127.0.0.1::18789", *args, IMAGE, "python3", "/opt/cx-shim/cx_shim.py"], check=True, capture_output=True)
         self.find()
 
     def find(self):
-        out = subprocess.run(["docker", "port", self.name, "18789"], check=True, capture_output=True, text=True).stdout
-        self.port = int(out.split()[0].rsplit(":", 1)[1])
+        out = subprocess.run(["docker", "port", self.name, "18789"], capture_output=True, text=True).stdout
+        self.port = int(out.split()[0].rsplit(":", 1)[1]) if out else None  # none: it ended at once
 
     def call(self, method, path, body=None, token=TOKEN, timeout=60):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
@@ -335,6 +359,62 @@ class ImageTest(unittest.TestCase):
             self.refused(a)
         finally:
             a.remove()
+
+    def test_a_chatgpt_sign_in_is_used_renewed_and_kept(self):
+        port = self.host.server_address[1]
+        state = "cx-test-" + uuid.uuid4().hex[:8]
+
+        def start(auth, **env):
+            a = Agent(port, volume=state, CX_MODEL="gpt-6.2-astra", CX_API_KEY="", CX_CHATGPT_AUTH=auth,
+                      CX_BASE_URL=f"http://host.docker.internal:{port}/backend-api/codex", CLAWUP_TOOL_MANDATES="1",
+                      CX_CHATGPT_ACCOUNT_URL=f"http://chatgpt.test:{port}/backend-api",
+                      CODEX_REFRESH_TOKEN_URL_OVERRIDE=f"http://host.docker.internal:{port}/oauth/token", **env)
+            self.addCleanup(a.remove)
+            self.assertTrue(a.ready(), getattr(a, "last", None))
+            return a
+
+        def used():
+            token = MODEL_CALLS[-1][0].removeprefix("Bearer ").split(".")[1]
+            return json.loads(base64.urlsafe_b64decode(token + "=="))["jti"]
+
+        self.addCleanup(subprocess.run, ["docker", "volume", "rm", "-f", state], capture_output=True)
+        given = json.dumps(sign_in(-60, "one"))
+        a = start(given)
+        self.assertEqual(a.ask("SAY hello"), "hello")
+        self.assertEqual((RENEWALS, used()), (["one"], "one+"))
+        # Nothing calls a tool past the mandates' check, and no command is handed the sign-in.
+        self.assertNotIn("exec", [t.get("name") for t in MODEL_CALLS[-1][1].get("tools") or []])
+        self.refused(a)
+        self.assertNotIn("refresh_token", a.ask("CALL exec_command env", user="env"))
+        self.assertEqual(a.sh("stat -c %a ~/.codex-agent/codex/auth.json").stdout.strip(), "600")
+        a.remove()
+        # Started again with what the owner gave: the renewed one is used.
+        a = start(given)
+        self.assertEqual(a.ask("SAY again"), "again")
+        self.assertIn("hello", json.dumps(a.history()))
+        self.assertEqual((RENEWALS, used()), (["one"], "one+"))
+        a.remove()
+        # The owner signed in again.
+        a = start(json.dumps(sign_in(3600, "two")))
+        self.assertEqual(a.ask("SAY anew"), "anew")
+        self.assertEqual(used(), "two")
+        a.remove()
+        # The agent is paid by a key now: no sign-in stays, and it goes on.
+        a = Agent(port, volume=state)
+        self.addCleanup(a.remove)
+        self.assertTrue(a.ready())
+        self.assertEqual(a.ask("SAY key"), "key")
+        self.assertEqual(MODEL_CALLS[-1][0], "Bearer model-key")
+        self.assertIn("hello", json.dumps(a.history()))
+        self.assertNotEqual(a.sh("test -e ~/.codex-agent/codex/auth.json").returncode, 0)
+
+    def test_half_a_sign_in_does_not_start(self):
+        a = Agent(self.host.server_address[1], CX_CHATGPT_AUTH='{"tokens": {"access_token": "x"}}')
+        self.addCleanup(a.remove)
+        self.assertFalse(a.ready(6) if a.port else False)
+        logs = subprocess.run(["docker", "logs", a.name], capture_output=True, text=True).stderr
+        self.assertIn("not a whole auth.json", logs)
+        self.assertNotIn('"x"', logs)
 
     def test_no_answer_from_zacto_refuses(self):
         down = Agent(self.host.server_address[1], CLAWUP_TOOL_MANDATES="1", CLAWUP_API_URL="http://127.0.0.1:9")

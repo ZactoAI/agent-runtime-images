@@ -19,6 +19,13 @@ hook: input typed into a running command, hosted web search, and code mode. All
 of it is root's and the agent is not. When you bump Codex, look again for tools
 whose `pre_tool_use_payload` is `None`.
 
+**ChatGPT sign-in.** With `CX_CHATGPT_AUTH` (the owner's `auth.json`) instead of a
+key, Codex asks OpenAI on the owner's plan. Codex renews the sign-in and each
+renewal ends the last, so the shim writes what the owner gave once and later
+starts keep Codex's own; a new `auth.json` replaces it. One sign-in serves one
+agent: two would end each other's. The agent's commands run as its user, so a
+shell can read it, as it can on the owner's own computer.
+
 Published as `ghcr.io/zactoai/codex:<CX_VERSION>-<CODEX_REVISION>`, which must
 match Zacto's `backend/bot_runtimes.json`.
 
