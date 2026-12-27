@@ -3,7 +3,7 @@
 Runtime images for the [Zacto](https://github.com/ZactoAI/Zacto) agent
 platform.
 
-Zacto supports four runtimes (authoritative list: Zacto's
+Zacto supports eight runtimes (authoritative list: Zacto's
 `backend/bot_runtimes.json` catalog). Two of them use **upstream open-source
 images directly** — they are listed here for reference only and are NOT built
 in this repo. This repo builds the ones that need a Zacto-baked gateway shim
@@ -16,6 +16,9 @@ in this repo. This repo builds the ones that need a Zacto-baked gateway shim
 | **tradingagents** | `ghcr.io/zactoai/tradingagents:0.7.1-shim13` (current catalog) | **Built here** — `tradingagents/` (upstream v0.7.1 + Zacto gateway shim) |
 | **opencode** | `ghcr.io/zactoai/opencode:2.6.7-shim1` | **Built here**: `opencode/` (upstream v2.6.7 + Zacto gateway shim) |
 | **codex** | `ghcr.io/zactoai/codex:0.180.0-shim1` | **Built here**: `codex/` (upstream v0.180.0 + Zacto gateway shim) |
+| **goose** | `ghcr.io/zactoai/goose:1.64.0-shim1` | **Built here**: `goose/` (upstream v1.64.0 + Zacto gateway shim) |
+| **deerflow** | `ghcr.io/zactoai/deerflow:2.2.0-shim1` | **Built here**: `deerflow/` (upstream v2.2.0's harness, no server or website, + Zacto gateway shim) |
+| **vibetrading** | `ghcr.io/zactoai/vibetrading:0.1.21-shim1` | **Built here**: `vibetrading/` (upstream v0.1.21 without live trading + Zacto gateway shim) |
 
 The Python gateway adapter here is distinct from the Rust `trusted-shim` node
 service. It does not schedule containers or generate policy proofs.

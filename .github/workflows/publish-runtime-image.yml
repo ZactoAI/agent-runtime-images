@@ -32,6 +32,12 @@ env:
   OPENCODE_REVISION: shim1
   # codex/: bump to release a new build of the same upstream version.
   CODEX_REVISION: shim1
+  # goose/: bump to release a new build of the same upstream version.
+  GOOSE_REVISION: shim1
+  # deerflow/: bump to release a new build of the same upstream version.
+  DEERFLOW_REVISION: shim1
+  # vibetrading/: bump to release a new build of the same upstream version.
+  VIBE_REVISION: shim1
 
 jobs:
   tradingagents:
@@ -246,6 +252,165 @@ jobs:
           docker push "$candidate"
           if [ "$exists" = 1 ]; then
             echo "::warning::$IMAGE is already published and is left as it is; bump CODEX_REVISION (or CX_VERSION) to release this build. It is published only as $candidate."
+            exit 0
+          fi
+          docker tag "$candidate" "$IMAGE"
+          docker push "$IMAGE"
+          echo "published $IMAGE"
+
+  goose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve image reference
+        id: ref
+        run: |
+          version=$(sed -n 's/^ARG GOOSE_VERSION=//p' goose/Dockerfile | head -1 | sed 's/^v//')
+          if [ -z "$version" ]; then
+            echo "::error::could not read GOOSE_VERSION from goose/Dockerfile"
+            exit 1
+          fi
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/goose:${version}-${GOOSE_REVISION}"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build, check and push
+        env:
+          IMAGE: ${{ steps.ref.outputs.image }}
+        run: |
+          set -euo pipefail
+          # Never move a reference a catalog may already point at.
+          if out=$(docker buildx imagetools inspect "$IMAGE" 2>&1); then
+            exists=1
+          elif grep -qi "not found" <<<"$out"; then
+            exists=0
+          else
+            echo "::error::could not check whether $IMAGE exists: $out"
+            exit 1
+          fi
+          candidate="${IMAGE%:*}:sha-$(git rev-parse HEAD)"
+          docker build \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            -t "$candidate" \
+            -f goose/Dockerfile goose
+          GS_IMAGE="$candidate" python3 -m unittest -v goose/tests/test_image.py
+          docker push "$candidate"
+          if [ "$exists" = 1 ]; then
+            echo "::warning::$IMAGE is already published and is left as it is; bump GOOSE_REVISION (or GOOSE_VERSION) to release this build. It is published only as $candidate."
+            exit 0
+          fi
+          docker tag "$candidate" "$IMAGE"
+          docker push "$IMAGE"
+          echo "published $IMAGE"
+
+  deerflow:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve image reference
+        id: ref
+        run: |
+          version=$(sed -n 's/^ARG DEERFLOW_VERSION=//p' deerflow/Dockerfile | head -1 | sed 's/^v//')
+          if [ -z "$version" ]; then
+            echo "::error::could not read DEERFLOW_VERSION from deerflow/Dockerfile"
+            exit 1
+          fi
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/deerflow:${version}-${DEERFLOW_REVISION}"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build, check and push
+        env:
+          IMAGE: ${{ steps.ref.outputs.image }}
+        run: |
+          set -euo pipefail
+          # Never move a reference a catalog may already point at.
+          if out=$(docker buildx imagetools inspect "$IMAGE" 2>&1); then
+            exists=1
+          elif grep -qi "not found" <<<"$out"; then
+            exists=0
+          else
+            echo "::error::could not check whether $IMAGE exists: $out"
+            exit 1
+          fi
+          candidate="${IMAGE%:*}:sha-$(git rev-parse HEAD)"
+          docker build \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            -t "$candidate" \
+            -f deerflow/Dockerfile deerflow
+          DF_IMAGE="$candidate" python3 -m unittest -v deerflow/tests/test_image.py
+          docker push "$candidate"
+          if [ "$exists" = 1 ]; then
+            echo "::warning::$IMAGE is already published and is left as it is; bump DEERFLOW_REVISION (or DEERFLOW_VERSION) to release this build. It is published only as $candidate."
+            exit 0
+          fi
+          docker tag "$candidate" "$IMAGE"
+          docker push "$IMAGE"
+          echo "published $IMAGE"
+
+  vibetrading:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve image reference
+        id: ref
+        run: |
+          version=$(sed -n 's/^ARG VIBE_VERSION=//p' vibetrading/Dockerfile | head -1 | sed 's/^v//')
+          if [ -z "$version" ]; then
+            echo "::error::could not read VIBE_VERSION from vibetrading/Dockerfile"
+            exit 1
+          fi
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/vibetrading:${version}-${VIBE_REVISION}"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build, check and push
+        env:
+          IMAGE: ${{ steps.ref.outputs.image }}
+        run: |
+          set -euo pipefail
+          # Never move a reference a catalog may already point at.
+          if out=$(docker buildx imagetools inspect "$IMAGE" 2>&1); then
+            exists=1
+          elif grep -qi "not found" <<<"$out"; then
+            exists=0
+          else
+            echo "::error::could not check whether $IMAGE exists: $out"
+            exit 1
+          fi
+          candidate="${IMAGE%:*}:sha-$(git rev-parse HEAD)"
+          docker build \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            -t "$candidate" \
+            -f vibetrading/Dockerfile vibetrading
+          VT_IMAGE="$candidate" python3 -m unittest -v vibetrading/tests/test_image.py
+          docker push "$candidate"
+          if [ "$exists" = 1 ]; then
+            echo "::warning::$IMAGE is already published and is left as it is; bump VIBE_REVISION (or VIBE_VERSION) to release this build. It is published only as $candidate."
             exit 0
           fi
           docker tag "$candidate" "$IMAGE"

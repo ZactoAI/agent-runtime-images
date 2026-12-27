@@ -62,3 +62,42 @@ jobs:
         env:
           CX_IMAGE: cx:test
         run: python3 -m unittest -v codex/tests/test_image.py
+
+  goose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the Goose image
+        run: docker build -t goose:test -f goose/Dockerfile goose
+
+      - name: Run the image end to end (stand-in model, app and mandates)
+        env:
+          GS_IMAGE: goose:test
+        run: python3 -m unittest -v goose/tests/test_image.py
+
+  deerflow:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the DeerFlow image
+        run: docker build -t deerflow:test -f deerflow/Dockerfile deerflow
+
+      - name: Run the image end to end (stand-in model, app and mandates)
+        env:
+          DF_IMAGE: deerflow:test
+        run: python3 -m unittest -v deerflow/tests/test_image.py
+
+  vibetrading:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the Vibe-Trading image
+        run: docker build -t vibetrading:test -f vibetrading/Dockerfile vibetrading
+
+      - name: Run the image end to end (stand-in model, app and mandates)
+        env:
+          VT_IMAGE: vibetrading:test
+        run: python3 -m unittest -v vibetrading/tests/test_image.py
