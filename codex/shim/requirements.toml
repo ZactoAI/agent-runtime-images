@@ -1,0 +1,31 @@
+# /etc/codex/requirements.toml: what neither the agent nor its configuration can
+# change. Root's, and the agent is not root.
+allow_managed_hooks_only = true
+allowed_web_search_modes = ["disabled"]
+
+[features]
+hooks = true
+# Input typed into a command already running, and tools called from code, are
+# not told to PreToolUse as such: with no terminal a command takes no input.
+unified_exec_tty = false
+code_mode = false
+code_mode_only = false
+# Tools of OpenAI's own apps and desktop, some of which run at the model's
+# provider, unasked. The plugin catalog is also 6,000 files in the agent's disk.
+plugins = false
+remote_plugin = false
+apps = false
+browser_use = false
+in_app_browser = false
+computer_use = false
+image_generation = false
+
+[hooks]
+managed_dir = "/opt/cx-shim"
+
+[[hooks.PreToolUse]]
+[[hooks.PreToolUse.hooks]]
+type = "command"
+command = "/usr/bin/python3 -I /opt/cx-shim/mandates.py"
+timeout = 20
+onFailure = "block"
