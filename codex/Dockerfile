@@ -2,7 +2,7 @@
 # agent expects (git, ripgrep, Node, Python), and the Zacto gateway shim
 # (shim/cx_shim.py).
 #
-#   docker build -t clawup/codex:0.180.0-shim2 -f codex/Dockerfile codex
+#   docker build -t clawup/codex:0.180.0-shim3 -f codex/Dockerfile codex
 #
 # The provisioner's bootstrap (sh -lc) takes over PID 1, so there is no
 # ENTRYPOINT. `node` (1000:1000) is the user the provisioner deploys as.
@@ -33,10 +33,12 @@ COPY shim/ /opt/cx-shim/
 # Codex asks OpenAI's newer models in ways only OpenAI itself takes: the tools
 # inside the conversation (`additional_tools`, GPT-5.6 on), a tool search that
 # OpenAI runs (GPT-5.5 on), and tools called from code, which is off here. How it
-# asks the others works for every model.
+# asks the others works for every model. With a ChatGPT sign-in OpenAI is asked, so
+# only tools called from code are off (models-openai.json).
 RUN set -eu; install -D -m 0644 /opt/cx-shim/requirements.toml /etc/codex/requirements.toml; \
     codex debug models --bundled | jq '.models |= map(.use_responses_lite = false | .tool_mode = null | .supports_search_tool = false)' > /opt/cx-shim/models.json; \
     jq -e '(.models | length) > 0 and all(.models[]; .use_responses_lite == false and .supports_search_tool == false)' /opt/cx-shim/models.json; \
+    codex debug models --bundled | jq '.models |= map(.tool_mode = null)' > /opt/cx-shim/models-openai.json; \
     rm -rf /root/.codex; \
     install -d -o node -g node /home/node/.codex-agent
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
