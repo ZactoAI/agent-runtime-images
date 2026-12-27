@@ -98,6 +98,9 @@ def config():
         "providers": {provider: entry},
         "update": "disable",
         "share": "disabled",
+        # Its own search waits on providers an agent has no account with; agents
+        # search with the app Zacto connects (Exa).
+        "websearch": False,
         # Nobody is there to answer a prompt: the container is the boundary, and
         # the agent's mandates decide its tools when it has any.
         "permissions": [

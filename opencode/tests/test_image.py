@@ -173,6 +173,7 @@ class ImageTest(unittest.TestCase):
         self.assertEqual(a.ask("SAY one"), "one")
         self.assertEqual(a.ask("CALL shell echo $((40+2)) > kept.txt; cat kept.txt"), "Let me see.\n\nResult: 42\n")
         self.assertEqual(MODEL_CALLS[-1][0], "Bearer model-key")
+        self.assertNotIn("websearch", [x["function"]["name"] for x in MODEL_CALLS[-1][1]["tools"]])
         self.assertIn("one", json.dumps(MODEL_CALLS[-1][1]["messages"]), "the model is given what was said before")
         h = a.history()
         self.assertFalse(h["working"])
