@@ -1,0 +1,1 @@
+{"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "python3 -I /opt/gs-shim/mandates.py", "timeout": 20, "on_failure": "block"}]}]}}
