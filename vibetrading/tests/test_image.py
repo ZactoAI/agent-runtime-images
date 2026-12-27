@@ -130,7 +130,8 @@ class Host(BaseHTTPRequestHandler):
 class Agent:
     def __init__(self, host_port, **env):
         self.name = "vt-test-" + uuid.uuid4().hex[:8]
-        env = {"OPENCLAW_GATEWAY_TOKEN": TOKEN, "VT_MODEL": "vendor/model-1", "VT_CONTEXT_WINDOW": "128000", "VT_STATE_DIR": "/home/node/.vibe-agent", "VT_API_KEY": "model-key",
+        # The PATH is the provisioner's, not the image's.
+        env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "OPENCLAW_GATEWAY_TOKEN": TOKEN, "VT_MODEL": "vendor/model-1", "VT_CONTEXT_WINDOW": "128000", "VT_STATE_DIR": "/home/node/.vibe-agent", "VT_API_KEY": "model-key",
                "VT_BASE_URL": f"http://host.docker.internal:{host_port}/v1", "CLAWUP_API_URL": f"http://host.docker.internal:{host_port}", **env}
         args = [x for k, v in env.items() for x in ("-e", f"{k}={v}")]
         subprocess.run(["docker", "run", "-d", "--memory", "4g", "--cpus", "2", "--name", self.name, "--add-host", "host.docker.internal:host-gateway",
@@ -215,7 +216,7 @@ class ImageTest(unittest.TestCase):
 
     def prices(self, agent):
         """A symbol of the owner's own, so a backtest needs no network."""
-        agent.sh(f"mkdir -p {DATA}/data-bridge; python3 - <<'E'\n"
+        agent.sh(f"mkdir -p {DATA}/data-bridge; /opt/venv/bin/python - <<'E'\n"
                  "import os, pandas as pd, numpy as np\n"
                  f"d = os.path.expanduser('{DATA}/data-bridge')\n"
                  "i = pd.bdate_range('2024-10-01', '2025-07-31'); c = 100 + 5 * np.sin(np.arange(len(i)) / 7) + np.arange(len(i)) / 20\n"
@@ -355,7 +356,7 @@ for f in todo:
         raise SystemExit(f"{f.__module__}.{f.__name__} runs")
 print("refused", len(todo), brokers >= 30)
 """
-        out = subprocess.run(["docker", "exec", "-i", a.name, "python3", "-"], input=code, capture_output=True, text=True, timeout=120)
+        out = subprocess.run(["docker", "exec", "-i", a.name, "/opt/venv/bin/python", "-"], input=code, capture_output=True, text=True, timeout=120)
         self.assertRegex(out.stdout, r"refused \d+ True", out.stderr[-1500:])
         # The routes that would allow and start it are not there either.
         code = """
@@ -364,7 +365,7 @@ sys.path.insert(0, "/opt/vibe/agent")
 import api_server
 print([p for p in (getattr(r, "path", "") for r in api_server.app.routes) if p.startswith(("/live/", "/mandate"))])
 """
-        out = subprocess.run(["docker", "exec", "-i", "-e", "HOME=/tmp/routes", a.name, "python3", "-"], input=code, capture_output=True, text=True, timeout=120)
+        out = subprocess.run(["docker", "exec", "-i", "-e", "HOME=/tmp/routes", a.name, "/opt/venv/bin/python", "-"], input=code, capture_output=True, text=True, timeout=120)
         self.assertEqual(out.stdout.strip().splitlines()[-1:], ["[]"], out.stderr[-800:])
 
     # ── Mandates ─────────────────────────────────────────────────────────────

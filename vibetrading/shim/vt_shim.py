@@ -35,6 +35,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HOME = os.environ.get("HOME", "/home/node")
 STATE = os.environ.get("VT_STATE_DIR") or os.path.join(HOME, ".vibe-agent")
 WORKSPACE = os.path.join(STATE, "workspace")
+VENV = "/opt/venv/bin"  # named in full: Zacto starts the agent with a PATH of its own
 SERVER_HOME = os.path.join(STATE, "home")  # its ~: all it keeps is in ~/.vibe-trading
 DATA = os.path.join(SERVER_HOME, ".vibe-trading")
 SESSIONS_FILE = os.path.join(STATE, "sessions.json")
@@ -597,8 +598,9 @@ def main():
     while not stopping.is_set():
         prepare()
         started = time.monotonic()
-        proc = subprocess.Popen([sys.executable, "-m", "uvicorn", "api_server:app", "--host", "127.0.0.1", "--port", str(SERVER_PORT),
-                                 "--no-access-log", "--timeout-graceful-shutdown", "3"], cwd=SOURCE, env=environment())
+        proc = subprocess.Popen([VENV + "/python", "-m", "uvicorn", "api_server:app", "--host", "127.0.0.1", "--port", str(SERVER_PORT),
+                                 "--no-access-log", "--timeout-graceful-shutdown", "3"], cwd=SOURCE,
+                                env={**environment(), "PATH": VENV + ":" + os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")})
         try:
             code = proc.wait()
         finally:

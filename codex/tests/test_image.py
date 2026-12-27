@@ -1,7 +1,7 @@
 """The built image end to end: a stand-in model, a connected app and Zacto's
 mandates on the host, the real Codex and shim in the container.
 
-    CX_IMAGE=clawup/codex:0.180.0-shim1 python3 -m unittest -v codex/tests/test_image.py
+    CX_IMAGE=clawup/codex:0.180.0-shim2 python3 -m unittest -v codex/tests/test_image.py
 """
 import http.client
 import json
@@ -13,7 +13,7 @@ import unittest
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-IMAGE = os.environ.get("CX_IMAGE", "clawup/codex:0.180.0-shim1")
+IMAGE = os.environ.get("CX_IMAGE", "clawup/codex:0.180.0-shim2")
 TOKEN = "gateway-token"
 ASKED = []       # what the agent asked its mandates
 MODEL_CALLS = [] # requests the model got
@@ -318,6 +318,23 @@ class ImageTest(unittest.TestCase):
         tools = {t.get("name"): t for t in MODEL_CALLS[-1][1]["tools"]}
         self.assertNotIn("tty", tools["exec_command"]["parameters"]["properties"])
         self.assertNotIn("exec", tools)
+
+    def test_openais_newer_models_are_asked_like_the_others(self):
+        """Codex would put their tools inside the conversation, which only OpenAI takes."""
+        a = Agent(self.host.server_address[1], CX_MODEL="openai/gpt-6.2-astra", CLAWUP_TOOL_MANDATES="1")
+        try:
+            a.ready()
+            self.assertIn("\nhi\n", a.ask("CALL exec_command echo hi"))
+            for _, body in MODEL_CALLS[-2:]:
+                self.assertEqual(body["model"], "openai/gpt-6.2-astra")
+                self.assertIn("exec_command", [t.get("name") for t in body["tools"]])
+                self.assertNotIn("additional_tools", [i.get("type") for i in body["input"]])
+                self.assertNotIn("effort", body.get("reasoning") or {})
+                self.assertNotIn("reasoning.encrypted_content", body.get("include") or [])
+                self.assertNotIn("tool_search", [t.get("type") for t in body["tools"]])
+            self.refused(a)
+        finally:
+            a.remove()
 
     def test_no_answer_from_zacto_refuses(self):
         down = Agent(self.host.server_address[1], CLAWUP_TOOL_MANDATES="1", CLAWUP_API_URL="http://127.0.0.1:9")
