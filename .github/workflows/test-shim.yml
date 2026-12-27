@@ -49,3 +49,16 @@ jobs:
         env:
           OC_IMAGE: oc:test
         run: python3 -m unittest -v opencode/tests/test_image.py
+
+  codex:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the Codex image
+        run: docker build -t cx:test -f codex/Dockerfile codex
+
+      - name: Run the image end to end (stand-in model, app and mandates)
+        env:
+          CX_IMAGE: cx:test
+        run: python3 -m unittest -v codex/tests/test_image.py
