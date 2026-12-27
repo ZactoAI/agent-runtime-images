@@ -3,10 +3,10 @@
 Runtime images for the [Zacto](https://github.com/ZactoAI/Zacto) agent
 platform.
 
-Zacto supports three runtimes (authoritative list: Zacto's
+Zacto supports four runtimes (authoritative list: Zacto's
 `backend/bot_runtimes.json` catalog). Two of them use **upstream open-source
 images directly** — they are listed here for reference only and are NOT built
-in this repo. This repo builds the one that needs a Zacto-baked gateway shim
+in this repo. This repo builds the ones that need a Zacto-baked gateway shim
 (because upstream publishes no registry image and no HTTP surface):
 
 | Runtime | Image | Source |
@@ -14,6 +14,7 @@ in this repo. This repo builds the one that needs a Zacto-baked gateway shim
 | **openclaw** | `ghcr.io/openclaw/openclaw:2026.11.6` (catalog; Compose has a separate fallback) | Upstream open source — pulled directly, not built here |
 | **hermes** | `nousresearch/hermes-agent:v0.23.3`; with mandates `ghcr.io/zactoai/hermes-agent:0.23.3-nonroot2` (uid 1000) | Upstream open source, pulled directly; the non-root build for agents with mandates is **built here** — `hermes/` |
 | **tradingagents** | `ghcr.io/zactoai/tradingagents:0.7.1-shim13` (current catalog) | **Built here** — `tradingagents/` (upstream v0.7.1 + Zacto gateway shim) |
+| **opencode** | `ghcr.io/zactoai/opencode:2.6.7-shim1` | **Built here**: `opencode/` (upstream v2.6.7 + Zacto gateway shim) |
 
 The Python gateway adapter here is distinct from the Rust `trusted-shim` node
 service. It does not schedule containers or generate policy proofs.

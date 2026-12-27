@@ -36,3 +36,16 @@ jobs:
         run: >-
           docker run --rm -v "$PWD/tradingagents:/w:ro" -w /w --entrypoint /opt/hl/bin/python ta:test
           -m unittest -v tests.test_hl_trade.SignsForTheSdk
+
+  opencode:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the OpenCode image
+        run: docker build -t oc:test -f opencode/Dockerfile opencode
+
+      - name: Run the image end to end (stand-in model, app and mandates)
+        env:
+          OC_IMAGE: oc:test
+        run: python3 -m unittest -v opencode/tests/test_image.py
